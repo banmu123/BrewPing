@@ -410,7 +410,7 @@ OpenCode、Claude、Claude Code、Codex、pi 等名称归各自所有者所有�
 
 ## 📄 许可证
 
-[MIT](LICENSE)。
+项目源代码采用 [MIT](LICENSE) 许可证。代码许可证与项目品牌规则是两件事：关于 BrewPing 名称、Logo 和品牌标识的使用说明，请参阅 [TRADEMARKS.md](TRADEMARKS.md)。
 
 BrewPing 不打包、不再分发任何第三方 Agent，只检测并调用你本机已安装的命令行工具。
 

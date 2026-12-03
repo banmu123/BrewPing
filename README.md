@@ -483,7 +483,8 @@ compatibility — see **[TRADEMARKS.md](TRADEMARKS.md)** for the per-name list.
 
 ## 📄 License
 
-[MIT](LICENSE).
+Source code is licensed under [MIT](LICENSE). The code license and the project's brand rules are
+separate: for the BrewPing name, logo and project branding, see [TRADEMARKS.md](TRADEMARKS.md).
 
 BrewPing does not bundle or redistribute any third-party agent. It only detects and runs the
 command-line tools you have already installed on your own computer.
