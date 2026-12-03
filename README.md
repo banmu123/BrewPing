@@ -34,6 +34,8 @@ work stays on your machine: no account, no analytics, no server of ours in the p
 
 ![Android](https://img.shields.io/badge/Android-8%2B-3DDC84?logo=android&logoColor=white)
 
+<a href="https://origintech.live/products/brewping?o=e81aa7e" target="_blank" rel="noopener noreferrer"><img src="https://origintech.live/badge.svg" alt="Featured on Origin Tech" width="200" height="44"></a>
+
 </div>
 
 The `CI` badge points to [`.github/workflows/ci.yml`](.github/workflows/ci.yml): five jobs — Swift

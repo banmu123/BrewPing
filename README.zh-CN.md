@@ -32,6 +32,8 @@ BrewPing 让你在自己的 Mac 或 Windows 上监控、操作并审批正在运
 
 ![Android](https://img.shields.io/badge/Android-8%2B-3DDC84?logo=android&logoColor=white)
 
+<a href="https://origintech.live/products/brewping?o=e81aa7e" target="_blank" rel="noopener noreferrer"><img src="https://origintech.live/badge.svg" alt="收录于 Origin Tech" width="200" height="44"></a>
+
 </div>
 
 `CI` 徽章指向 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)：五个 job —— Swift 核心、iOS + watchOS 编译、Windows Rust、Android、仓库卫生检查 —— 在**每次 push 和 PR** 都会跑，另有每日定时运行捕捉 runner 工具链漂移。这是真正「每次推送都跑测试」的 CI，不是只在打 tag 时打包的工作流。
