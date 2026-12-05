@@ -321,13 +321,17 @@ pub struct SuccessResponse {
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
-    let is_public = (method == "POST" && path == "/api/pair")
-        || (method == "GET" && path == "/api/status");
+    let is_public =
+        (method == "POST" && path == "/api/pair") || (method == "GET" && path == "/api/status");
 
     if !is_public {
-        if let AuthDecision::Denied { status, error } = state.pairing.authorize(&method, req.headers())
+        if let AuthDecision::Denied { status, error } =
+            state.pairing.authorize(&method, req.headers())
         {
-            return json_response(status, serde_json::json!({ "success": false, "error": error }));
+            return json_response(
+                status,
+                serde_json::json!({ "success": false, "error": error }),
+            );
         }
     }
     next.run(req).await
@@ -345,8 +349,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agents/{agent_id}/switch", post(handle_switch_agent))
         .route("/api/agents/{agent_id}/models", get(handle_agent_models))
         .route("/api/agents/models/default", post(handle_set_default_model))
-        .route("/api/agents/workdir", post(super::folder_api::handle_set_agent_workdir))
-        .route("/api/folders/roots", get(super::folder_api::handle_folder_roots))
+        .route(
+            "/api/agents/workdir",
+            post(super::folder_api::handle_set_agent_workdir),
+        )
+        .route(
+            "/api/folders/roots",
+            get(super::folder_api::handle_folder_roots),
+        )
         .route("/api/folders", get(super::folder_api::handle_browse_folder))
         .route("/api/pair", post(handle_pair))
         .route("/api/message", post(handle_send_message))
@@ -379,7 +389,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/discovery/refresh", post(handle_discovery_refresh))
         .fallback(handle_not_found)
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -399,6 +412,30 @@ async fn handle_not_found(method: axum::http::Method, uri: axum::http::Uri) -> R
     )
 }
 
+/// 绑定监听 socket，显式打开 `SO_REUSEADDR`。
+///
+/// 为什么不能直接用 `TcpListener::bind`：
+/// - 更新安装失败后要把服务**原端口**拉回来（`lifecycle::start_services`），
+///   而上一轮连接会留下 TIME_WAIT，默认 bind 会失败 → 端口漂到 +1 →
+///   手机端记住的 `ip:port` 失效（CI 上就是这样暴露的）；
+/// - `SO_REUSEADDR` 只放宽 TIME_WAIT 复用，**不会**让两个进程同时监听同一端口
+///   （那是 `SO_REUSEPORT` 的语义，这里刻意不用：端口被别人占着时必须回落到 +1
+///   而不是"共享"）。
+fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
 /// Start the HTTP server on the given port (with fallback).
 pub async fn start_server(
     state: AppState,
@@ -415,7 +452,7 @@ pub async fn start_server(
     for port in &ports_to_try {
         let addr: SocketAddr = format!("0.0.0.0:{}", port).parse().unwrap();
         let router = build_router(state.clone());
-        let listener = match tokio::net::TcpListener::bind(&addr).await {
+        let listener = match bind_listener(addr) {
             Ok(l) => l,
             Err(_) => continue,
         };
@@ -652,15 +689,9 @@ async fn handle_switch_agent(
         )
             .into_response();
     }
-    let known = state
-        .agents
-        .read()
-        .await
-        .iter()
-        .any(|a| a.id == agent_id);
+    let known = state.agents.read().await.iter().any(|a| a.id == agent_id);
     // Agent 列表在后台探测完成前是空的：用目录兜底，避免「刚启动就切 Agent」被误判 404。
-    let known = known
-        || crate::services::agent_discovery::catalog_definition(&agent_id).is_some();
+    let known = known || crate::services::agent_discovery::catalog_definition(&agent_id).is_some();
     if !known {
         return (
             StatusCode::NOT_FOUND,
@@ -726,7 +757,11 @@ async fn handle_stop_session(
     drop(active);
 
     log::info!("Session stopped: {:?}", sid);
-    command_runner::emit(&state, "active-conversation-changed", serde_json::json!(null));
+    command_runner::emit(
+        &state,
+        "active-conversation-changed",
+        serde_json::json!(null),
+    );
     Json(SuccessResponse {
         success: true,
         default_agent: None,
@@ -761,7 +796,10 @@ async fn handle_send_message(
     if let Some(client_id) = body.command_id.as_deref() {
         if !client_id.trim().is_empty() {
             if let Some(existing) = state.command_store.get(client_id.trim()).await {
-                log::info!("Idempotent replay for command {client_id} (status: {})", existing.status);
+                log::info!(
+                    "Idempotent replay for command {client_id} (status: {})",
+                    existing.status
+                );
                 return Json(SuccessResponse {
                     success: true,
                     default_agent: None,
@@ -884,7 +922,11 @@ async fn resolve_command_target(
         "conversations-changed",
         serde_json::json!({ "id": conv.id }),
     );
-    command_runner::emit(state, "active-conversation-changed", serde_json::json!(conv.id));
+    command_runner::emit(
+        state,
+        "active-conversation-changed",
+        serde_json::json!(conv.id),
+    );
     Ok((conv.id, agent_id))
 }
 
@@ -929,8 +971,15 @@ pub async fn submit_command(
         .await;
 
     // 用户消息：转录 + 终端回显 + 调度指针（单一写出口，方案 §6.3）
-    command_runner::append_to_conversation(state, &conv_id, "user", text, source, Some(&command_id))
-        .await;
+    command_runner::append_to_conversation(
+        state,
+        &conv_id,
+        "user",
+        text,
+        source,
+        Some(&command_id),
+    )
+    .await;
     {
         let mut map = state.terminal.agents.write().await;
         if let Some(term) = map.get_mut(&agent_id) {
@@ -1012,7 +1061,10 @@ async fn handle_get_message(
             Json(CommandStatusResponse {
                 command_id: id.clone(),
                 // 真实的对话归属（TC-CA-04）；未知命令回落 "unknown"（与旧契约一致）。
-                session_id: e.conversation_id.clone().unwrap_or_else(|| "unknown".to_string()),
+                session_id: e
+                    .conversation_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
                 status: e.status,
                 response: e.response,
                 raw_output: None,
@@ -1186,10 +1238,7 @@ async fn handle_list_approvals(State(state): State<AppState>) -> Json<serde_json
 /// 为什么要有它：挂起的命令在批准之前**没有 commandId**（真正执行时才生成），
 /// 客户端只靠「审批还在不在列表里」分不清批准 / 拒绝 / 超时，旧实现只能拿对话
 /// 转录里最新出现的 commandId 去猜 —— 同一对话里别的设备发命令就会认错。
-async fn handle_get_approval(
-    Path(id): Path<String>,
-    State(state): State<AppState>,
-) -> Response {
+async fn handle_get_approval(Path(id): Path<String>, State(state): State<AppState>) -> Response {
     if id.is_empty() || id.starts_with("mode") {
         return json_response(
             404,
@@ -1300,8 +1349,15 @@ async fn handle_decide_approval(
             // 批准后回**提交时所属的对话**执行（pending 记住了归属，
             // 与 macOS ConversationCommandService.decide 一致）；
             // 缺省（旧 pending / 桌面路径）回落 active 对话。
-            match submit_command(&state, &text, resolution.conversation_id.as_deref(), None, None, None)
-                .await
+            match submit_command(
+                &state,
+                &text,
+                resolution.conversation_id.as_deref(),
+                None,
+                None,
+                None,
+            )
+            .await
             {
                 Ok(response) => {
                     // 这条命令实际落入的对话：pending 记住了归属；缺省时用执行层
@@ -1327,10 +1383,9 @@ async fn handle_decide_approval(
                     Json(payload).into_response()
                 }
                 Err(status) => {
-                    state.approval.mark_failed(
-                        &id,
-                        &format!("submit failed (HTTP {})", status.as_u16()),
-                    );
+                    state
+                        .approval
+                        .mark_failed(&id, &format!("submit failed (HTTP {})", status.as_u16()));
                     json_response(
                         status.as_u16(),
                         serde_json::json!({
@@ -1366,8 +1421,26 @@ mod tests {
     ///
     /// 真实路径下 token 是随机生成并落盘的，测试无法预先得知；
     /// 而裸 TCP 测试体必须自己拼鉴权头，因此这里注入一个可预期的 token。
-    const TEST_TOKEN: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // TC-HS-00  监听 socket 必须带 SO_REUSEADDR
+    //
+    // 这是「更新安装失败后原端口恢复」的前提：上一轮连接会让本端进入 TIME_WAIT，
+    // 没有该选项时立即重新 bind 会 EADDRINUSE，端口漂到 +1，手机端记住的地址失效。
+    // （CI 上曾被 `lifecycle::stop_then_start_restores_on_same_port` 抓到。）
+    #[tokio::test]
+    async fn listener_sets_reuse_address() {
+        let port = next_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let listener = bind_listener(addr).expect("bind");
+        let std_listener: std::net::TcpListener = listener.into_std().expect("into_std");
+        let sock = socket2::SockRef::from(&std_listener);
+        assert_eq!(
+            sock.reuse_address().expect("query SO_REUSEADDR"),
+            true,
+            "监听 socket 必须开启 SO_REUSEADDR，否则 TIME_WAIT 会挡住原端口恢复"
+        );
+    }
 
     fn next_port() -> u16 {
         // start_server 会依次尝试 port..port+3，步长 8 保证并行测试互不冲突
@@ -1381,7 +1454,11 @@ mod tests {
             installed,
             active: installed,
             executable: executable.map(|s| s.to_string()),
-            version: if installed { Some("1.0.0".into()) } else { None },
+            version: if installed {
+                Some("1.0.0".into())
+            } else {
+                None
+            },
         }
     }
 
@@ -1603,7 +1680,9 @@ mod tests {
         store.set_working("cmd_1").await;
         assert_eq!(store.get("cmd_1").await.unwrap().status, "working");
 
-        store.set_completed("cmd_1", "done".into(), Some(1.25)).await;
+        store
+            .set_completed("cmd_1", "done".into(), Some(1.25))
+            .await;
         let e = store.get("cmd_1").await.unwrap();
         assert_eq!(e.status, "completed");
         assert_eq!(e.response.as_deref(), Some("done"));
@@ -1620,7 +1699,12 @@ mod tests {
         store.insert_pending("cmd_2", Some("conv_2")).await;
         store.set_working("cmd_2").await;
         store
-            .set_failed("cmd_2", "boom".into(), Some("process_exited".into()), Some(0.5))
+            .set_failed(
+                "cmd_2",
+                "boom".into(),
+                Some("process_exited".into()),
+                Some(0.5),
+            )
             .await;
         let e = store.get("cmd_2").await.unwrap();
         assert_eq!(e.status, "failed");
@@ -1637,8 +1721,14 @@ mod tests {
         assert_eq!(run_phase("working", None, now), "thinking");
         assert_eq!(run_phase("working", Some(now - 1_000), now), "streaming");
         assert_eq!(run_phase("working", Some(now - 29_999), now), "streaming");
-        assert_eq!(run_phase("working", Some(now - RUN_STALL_MS), now), "stalled");
-        assert_eq!(run_phase("completed", Some(now - 999_999), now), "completed");
+        assert_eq!(
+            run_phase("working", Some(now - RUN_STALL_MS), now),
+            "stalled"
+        );
+        assert_eq!(
+            run_phase("completed", Some(now - 999_999), now),
+            "completed"
+        );
         assert_eq!(run_phase("completed_with_raw", None, now), "completed");
         assert_eq!(run_phase("failed", None, now), "failed");
         assert_eq!(run_phase("unknown_status", None, now), "idle");
@@ -1666,7 +1756,10 @@ mod tests {
         assert_eq!(first["commandId"], "cmd_client_idem_1");
 
         let (_, second) = post(srv.port, "/api/message", body);
-        assert_eq!(second["commandId"], "cmd_client_idem_1", "重试必须返回同一命令");
+        assert_eq!(
+            second["commandId"], "cmd_client_idem_1",
+            "重试必须返回同一命令"
+        );
 
         // 转录里该用户消息只有一条（没有重复执行）
         let conv_id = first["sessionId"].as_str().unwrap().to_string();
@@ -1886,7 +1979,11 @@ mod tests {
     async fn message_roundtrip_completes() {
         let srv = spawn_server().await;
         // 回声桩：忽略参数，输出固定标记（.cmd 会经 cmd.exe 启动，参数不可靠是既知坑）
-        let bat = write_stub("ht08-echo", "echo ECHOED-RESPONSE\n", "@echo ECHOED-RESPONSE\r\n");
+        let bat = write_stub(
+            "ht08-echo",
+            "echo ECHOED-RESPONSE\n",
+            "@echo ECHOED-RESPONSE\r\n",
+        );
         srv.state.agents.write().await[0] = crate::services::agent_discovery::AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),
@@ -1919,12 +2016,18 @@ mod tests {
         }
         assert_eq!(final_status, "completed", "命令应在超时前完成: {body}");
         assert!(
-            body["response"].as_str().unwrap().contains("ECHOED-RESPONSE"),
+            body["response"]
+                .as_str()
+                .unwrap()
+                .contains("ECHOED-RESPONSE"),
             "响应应来自真实 CLI 输出: {body}"
         );
         // TC-CA-04：sessionId 为真值（对话归属），不再是 "unknown"
         assert!(
-            body["sessionId"].as_str().unwrap_or("unknown").starts_with("conv_"),
+            body["sessionId"]
+                .as_str()
+                .unwrap_or("unknown")
+                .starts_with("conv_"),
             "轮询响应必须回填真实对话 ID: {body}"
         );
         let _ = std::fs::remove_file(&bat);
@@ -1980,11 +2083,17 @@ mod tests {
 
         // 非法 JSON
         let (code, _) = request(srv.port, "POST", "/api/agents/default", Some("{"));
-        assert!((400..500).contains(&code), "非法 JSON 应返回 4xx，实际 {code}");
+        assert!(
+            (400..500).contains(&code),
+            "非法 JSON 应返回 4xx，实际 {code}"
+        );
 
         // 缺少 text 字段
         let (code, _) = request(srv.port, "POST", "/api/message", Some("{}"));
-        assert!((400..500).contains(&code), "缺 text 应返回 4xx，实际 {code}");
+        assert!(
+            (400..500).contains(&code),
+            "缺 text 应返回 4xx，实际 {code}"
+        );
     }
 
     // TC-HT-13  端口回退：首选端口被占用时应自动顺延
@@ -1994,12 +2103,19 @@ mod tests {
     async fn port_fallback_when_preferred_is_taken() {
         let port = next_port();
         // 先占用首选端口
-        let blocker = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.unwrap();
+        let blocker = tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .unwrap();
         let (bound, handle) = start_server(test_state(), port, None)
             .await
             .expect("应回退到其他端口");
         assert_ne!(bound, port, "首选端口被占用时应使用其它端口");
-        assert!(((port + 1)..=(port + 3)).contains(&bound), "回退端口应在 {}-{} 之间，实际 {bound}", port + 1, port + 3);
+        assert!(
+            ((port + 1)..=(port + 3)).contains(&bound),
+            "回退端口应在 {}-{} 之间，实际 {bound}",
+            port + 1,
+            port + 3
+        );
 
         // 新端口应真实可用
         let (code, _) = request(bound, "GET", "/api/status", None);
@@ -2069,12 +2185,8 @@ mod tests {
         let srv = spawn_server_with_events(log.clone()).await;
 
         // 尚未生成配对码：任何码都换不到 token
-        let (code, raw) = request_anonymous(
-            srv.port,
-            "POST",
-            "/api/pair",
-            Some(r#"{"code":"000000"}"#),
-        );
+        let (code, raw) =
+            request_anonymous(srv.port, "POST", "/api/pair", Some(r#"{"code":"000000"}"#));
         assert_eq!(code, 401);
         assert_eq!(json(&raw)["success"], false);
 
@@ -2101,7 +2213,10 @@ mod tests {
                 "成功兑换后必须广播 device-paired 事件"
             );
             assert_eq!(
-                log_guard.iter().filter(|(e, _)| e == "device-paired").count(),
+                log_guard
+                    .iter()
+                    .filter(|(e, _)| e == "device-paired")
+                    .count(),
                 1,
                 "device-paired 只广播一次"
             );
@@ -2285,18 +2400,27 @@ mod tests {
     async fn another_devices_command_does_not_leak_into_approval_result() {
         let srv = spawn_server().await;
         use_fake_agent(&srv).await;
-        let conv = srv.state.conversations.create_with_options("opencode", None, None);
+        let conv = srv
+            .state
+            .conversations
+            .create_with_options("opencode", None, None);
 
         // 同一对话里两条挂起命令（模拟两台设备各自提交）
         let (_, a) = post(
             srv.port,
             "/api/message",
-            &format!(r#"{{"text":"rm -rf /tmp/a","conversationId":"{}"}}"#, conv.id),
+            &format!(
+                r#"{{"text":"rm -rf /tmp/a","conversationId":"{}"}}"#,
+                conv.id
+            ),
         );
         let (_, b) = post(
             srv.port,
             "/api/message",
-            &format!(r#"{{"text":"rm -rf /tmp/b","conversationId":"{}"}}"#, conv.id),
+            &format!(
+                r#"{{"text":"rm -rf /tmp/b","conversationId":"{}"}}"#,
+                conv.id
+            ),
         );
         let approval_a = a["approval"]["id"].as_str().unwrap().to_string();
         let approval_b = b["approval"]["id"].as_str().unwrap().to_string();
@@ -2336,11 +2460,17 @@ mod tests {
         use_fake_agent(&srv).await;
 
         // ① 客户端显式指定对话：回传的就是这条
-        let conv = srv.state.conversations.create_with_options("opencode", None, None);
+        let conv = srv
+            .state
+            .conversations
+            .create_with_options("opencode", None, None);
         let (_, v) = post(
             srv.port,
             "/api/message",
-            &format!(r#"{{"text":"rm -rf /tmp/a","conversationId":"{}"}}"#, conv.id),
+            &format!(
+                r#"{{"text":"rm -rf /tmp/a","conversationId":"{}"}}"#,
+                conv.id
+            ),
         );
         assert_eq!(v["status"], "pending_approval");
         let id = v["approval"]["id"].as_str().unwrap().to_string();
@@ -2387,7 +2517,10 @@ mod tests {
         let (_, v) = post(
             srv.port,
             "/api/message",
-            &format!(r#"{{"text":"git push --force","conversationId":"{}"}}"#, conv.id),
+            &format!(
+                r#"{{"text":"git push --force","conversationId":"{}"}}"#,
+                conv.id
+            ),
         );
         assert_eq!(v["status"], "pending_approval");
         let id3 = v["approval"]["id"].as_str().unwrap().to_string();
@@ -2425,7 +2558,10 @@ mod tests {
             .state
             .conversations
             .create_with_options("opencode", None, Some("auto"));
-        let conv_b = srv.state.conversations.create_with_options("opencode", None, None);
+        let conv_b = srv
+            .state
+            .conversations
+            .create_with_options("opencode", None, None);
 
         let (code, v) = post(
             srv.port,
@@ -2654,14 +2790,17 @@ mod tests {
         let (code, v) = get(srv.port, "/api/folders/roots");
         assert_eq!(code, 200);
         if cfg!(windows) {
-            assert_eq!(v["platform"], "windows", "platform 必须是 windows（不是 win32）");
-            assert_eq!(v["pathSeparator"], "\\");
-            assert!(
-                v["drives"].as_array().unwrap().len() >= 1,
-                "至少应有 C:"
+            assert_eq!(
+                v["platform"], "windows",
+                "platform 必须是 windows（不是 win32）"
             );
+            assert_eq!(v["pathSeparator"], "\\");
+            assert!(v["drives"].as_array().unwrap().len() >= 1, "至少应有 C:");
         } else {
-            assert_eq!(v["platform"], "macos", "platform 必须是 macos（iOS 据此选文案）");
+            assert_eq!(
+                v["platform"], "macos",
+                "platform 必须是 macos（iOS 据此选文案）"
+            );
             assert_eq!(v["pathSeparator"], "/");
             let drives = v["drives"].as_array().expect("drives 必须是数组");
             assert!(drives.iter().any(|d| d == "/"), "macOS 必须提供 / 作根");
@@ -2700,7 +2839,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn browse_rejects_unc() {
         let srv = spawn_server().await;
-        let (code, raw) = request(srv.port, "GET", "/api/folders?path=%5C%5Cserver%5Cshare", None);
+        let (code, raw) = request(
+            srv.port,
+            "GET",
+            "/api/folders?path=%5C%5Cserver%5Cshare",
+            None,
+        );
         assert_eq!(code, 400);
         let v = json(&raw);
         // Windows 报更精确的 unc-not-allowed；macOS 与 Swift FolderBrowser 一致报 path-invalid
@@ -2724,7 +2868,10 @@ mod tests {
         );
         assert_eq!(code, 400);
         assert!(
-            v["error"].as_str().unwrap().contains("does not support workdir"),
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not support workdir"),
             "错误信息必须明确说明不支持，实际: {}",
             v["error"]
         );
@@ -2754,7 +2901,10 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(v["success"], true);
         let stored = v["workdir"].as_str().unwrap().to_string();
-        assert!(!stored.starts_with("\\\\?\\"), "存盘路径必须已剥 \\\\?\\ 前缀");
+        assert!(
+            !stored.starts_with("\\\\?\\"),
+            "存盘路径必须已剥 \\\\?\\ 前缀"
+        );
 
         // 回读：/api/agents 里该 agent 的 workdir 应一致
         let (_, agents) = get(srv.port, "/api/agents");
@@ -2771,12 +2921,20 @@ mod tests {
         );
 
         // 清除：path=null → 200 且 workdir 变 null
-        let (code, v) = post(srv.port, "/api/agents/workdir", r#"{"agentId":"claude-code","path":null}"#);
+        let (code, v) = post(
+            srv.port,
+            "/api/agents/workdir",
+            r#"{"agentId":"claude-code","path":null}"#,
+        );
         assert_eq!(code, 200);
         assert!(v["workdir"].is_null());
 
         // 幂等：重复清除也是成功
-        let (code, _) = post(srv.port, "/api/agents/workdir", r#"{"agentId":"claude-code","path":null}"#);
+        let (code, _) = post(
+            srv.port,
+            "/api/agents/workdir",
+            r#"{"agentId":"claude-code","path":null}"#,
+        );
         assert_eq!(code, 200);
     }
 
@@ -2784,10 +2942,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn folder_endpoints_require_auth() {
         let srv = spawn_server().await;
-        for (method, path) in [
-            ("GET", "/api/folders/roots"),
-            ("GET", "/api/folders"),
-        ] {
+        for (method, path) in [("GET", "/api/folders/roots"), ("GET", "/api/folders")] {
             let (code, raw) = request_anonymous(srv.port, method, path, None);
             assert_eq!(code, 401, "{} {} 匿名必须 401", method, path);
             let parsed: serde_json::Value =
@@ -2808,7 +2963,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn browse_does_not_leak_file_content() {
         let srv = spawn_server().await;
-        let root = std::env::temp_dir().join(format!("brewping-ht39-{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("brewping-ht39-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(root.join("subdir")).unwrap();
         std::fs::write(root.join("secret.txt"), b"TOP SECRET CONTENT").unwrap();
 
@@ -2821,7 +2977,12 @@ mod tests {
         assert_eq!(code, 200);
         assert!(!raw.contains("TOP SECRET"), "绝不能返回文件正文");
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let names: Vec<&str> = v["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
         assert!(names.contains(&"subdir"), "目录应列出");
         assert!(!names.contains(&"secret.txt"), "文件必须被过滤");
         let _ = std::fs::remove_dir_all(root);
@@ -2901,13 +3062,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brewping-wd-gone-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir_str = dir.to_string_lossy().to_string();
-        srv.state
-            .workdir_prefs
-            .set("claude-code", Some(crate::services::folder_browser::validate_workdir(&dir_str).unwrap().as_str()));
+        srv.state.workdir_prefs.set(
+            "claude-code",
+            Some(
+                crate::services::folder_browser::validate_workdir(&dir_str)
+                    .unwrap()
+                    .as_str(),
+            ),
+        );
         std::fs::remove_dir_all(&dir).unwrap();
 
         // 切默认 agent 并开会话（POST /api/agents/default 会停掉已有会话）
-        post(srv.port, "/api/agents/default", r#"{"agent":"claude-code"}"#);
+        post(
+            srv.port,
+            "/api/agents/default",
+            r#"{"agent":"claude-code"}"#,
+        );
         let (code, _) = post(srv.port, "/api/session/start", "{}");
         assert_eq!(code, 200);
 
@@ -2964,11 +3134,20 @@ mod tests {
             .init_from_agents(&srv.state.agents.read().await.clone())
             .await;
         let dir_str = dir.to_string_lossy().to_string();
-        srv.state
-            .workdir_prefs
-            .set("claude-code", Some(crate::services::folder_browser::validate_workdir(&dir_str).unwrap().as_str()));
+        srv.state.workdir_prefs.set(
+            "claude-code",
+            Some(
+                crate::services::folder_browser::validate_workdir(&dir_str)
+                    .unwrap()
+                    .as_str(),
+            ),
+        );
 
-        post(srv.port, "/api/agents/default", r#"{"agent":"claude-code"}"#);
+        post(
+            srv.port,
+            "/api/agents/default",
+            r#"{"agent":"claude-code"}"#,
+        );
         post(srv.port, "/api/session/start", "{}");
 
         let (code, v) = post(srv.port, "/api/message", r#"{"text":"ignored"}"#);
@@ -3010,7 +3189,11 @@ mod tests {
 
     /// 把 opencode 指向回声桩（真实 spawn 路径测试的公共辅助）。
     async fn install_echo_opencode(srv: &TestServer) -> std::path::PathBuf {
-        let bat = write_stub("echo", "echo ECHOED-RESPONSE\n", "@echo ECHOED-RESPONSE\r\n");
+        let bat = write_stub(
+            "echo",
+            "echo ECHOED-RESPONSE\n",
+            "@echo ECHOED-RESPONSE\r\n",
+        );
         srv.state.agents.write().await[0] = crate::services::agent_discovery::AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),
@@ -3050,7 +3233,7 @@ mod tests {
         post(srv.port, "/api/session/start", "");
         let (_, v) = post(srv.port, "/api/session/start", "");
         let other = v["sessionId"].as_str().unwrap().to_string(); // 新 active
-        // 第一个对话不是 active
+                                                                  // 第一个对话不是 active
         let first = srv.state.conversations.list(true)[1].id.clone();
 
         let (code, v) = post(
@@ -3119,10 +3302,18 @@ mod tests {
         );
         assert_eq!(code, 200);
         let (_, status) = get(srv.port, "/api/status");
-        assert!(status["session"].is_null(), "归档 active 对话后 active 应为空");
+        assert!(
+            status["session"].is_null(),
+            "归档 active 对话后 active 应为空"
+        );
 
         // 未归档删除已被上面覆盖；归档态删除成功
-        let (code, raw) = request(srv.port, "DELETE", &format!("/api/conversations/{conv_id}"), Some(""));
+        let (code, raw) = request(
+            srv.port,
+            "DELETE",
+            &format!("/api/conversations/{conv_id}"),
+            Some(""),
+        );
         assert_eq!(code, 200);
         let v = json(&raw);
         assert_eq!(v["success"], true);
@@ -3315,15 +3506,17 @@ mod tests {
         );
         // 5) 增量不落盘：转录里仍然只有一条 assistant 条目
         assert_eq!(
-            conv.messages.iter().filter(|m| m.role == "assistant").count(),
+            conv.messages
+                .iter()
+                .filter(|m| m.role == "assistant")
+                .count(),
             1,
             "流式增量不得污染转录"
         );
-        assert!(
-            conv.messages
-                .iter()
-                .any(|m| m.role == "assistant" && m.text.contains("PART-THREE"))
-        );
+        assert!(conv
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.text.contains("PART-THREE")));
         let _ = std::fs::remove_file(&bat);
     }
 
@@ -3351,7 +3544,10 @@ mod tests {
         let conv_id = v["sessionId"].as_str().unwrap().to_string();
         let conv = wait_for_reply(&srv, &conv_id).await;
 
-        assert!(conv.messages.iter().any(|m| m.role == "error" && m.text.contains("boom")));
+        assert!(conv
+            .messages
+            .iter()
+            .any(|m| m.role == "error" && m.text.contains("boom")));
         assert_eq!(
             conv.latest_command_id, None,
             "收尾必须清掉调度指针，否则前端一直 busy"

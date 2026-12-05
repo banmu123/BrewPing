@@ -133,6 +133,14 @@ pub async fn start_services(handles: &ServiceHandles) -> Result<(), String> {
 pub async fn stop_services(handles: &ServiceHandles) {
     if let Some(handle) = handles.server_handle.write().await.take() {
         handle.abort();
+        // 🚨 必须等任务真正结束：`abort()` 只是投递取消信号，listener 的 drop
+        // 发生在任务被轮询到取消之后。若不等，"停止 → 立刻恢复" 会遇到
+        // 旧 socket 还没关 → bind 失败 → 端口漂到 +1（手机端地址失效）。
+        // 本机与 CI 都偶发复现过。
+        match tokio::time::timeout(std::time::Duration::from_secs(2), handle).await {
+            Ok(_) => {}
+            Err(_) => log::warn!("[lifecycle] HTTP 任务 2s 内未退出，继续停止流程"),
+        }
     }
     if let Some(mut broadcaster) = handles.mdns.lock().await.take() {
         broadcaster.stop();
@@ -272,11 +280,32 @@ mod tests {
         assert_eq!(*h.http_port.read().await, port, "恢复必须用原端口");
         assert_eq!(*h.runtime_state.read().unwrap(), RuntimeState::Online);
 
-        // 恢复后的 server 真的在 accept：探一次 /api/status（公开端点）
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("恢复后应可连接");
-        use std::io::Write;
-        let _ = stream
-            .write_all(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        // 恢复后的 server 真的在 accept：完整走一次 /api/status（公开端点）。
+        //
+        // 关键：用 `Connection: close` 并**读到 EOF** —— 服务端会主动关闭这条连接，
+        // 于是监听端口上留下 TIME_WAIT。随后再停→起时，如果没有 SO_REUSEADDR
+        // 就会 bind 失败、端口漂到 +1（CI 上正是这样暴露出问题的）。
+        {
+            use std::io::{Read, Write};
+            let mut stream =
+                std::net::TcpStream::connect(("127.0.0.1", port)).expect("恢复后应可连接");
+            stream
+                .write_all(
+                    b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .expect("写请求");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).expect("读响应");
+            assert!(
+                String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"),
+                "恢复后的服务必须能正常响应"
+            );
+        }
+        stop_services(&h).await;
+
+        // 带 TIME_WAIT 再次恢复：端口必须还是同一个（SO_REUSEADDR 的回归点）
+        start_services(&h).await.expect("TIME_WAIT 后仍应恢复");
+        assert_eq!(*h.http_port.read().await, port, "TIME_WAIT 后端口不得漂移");
         stop_services(&h).await;
     }
 
