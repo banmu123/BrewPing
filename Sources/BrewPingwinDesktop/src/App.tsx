@@ -14,10 +14,12 @@ import {
   Globe,
   Info,
   Layers,
+  Loader2,
   Minus,
   Pin,
   PinOff,
   QrCode,
+  RefreshCw,
   ShieldCheck,
   Square,
   SquarePen,
@@ -66,7 +68,9 @@ import { WorkdirPicker } from "./components/chat/workdir-picker";
 import { EnvironmentCard } from "./components/settings/environment-card";
 import { ModelConfigCard } from "./components/settings/model-config-card";
 import { SetupWizard } from "./components/setup/setup-wizard";
+import { UpdateBanner } from "./components/update-banner";
 import { SetupState } from "./lib/setup-state";
+import { useUpdate } from "./lib/use-update";
 import { cn } from "./lib/utils";
 import { useI18n, intlLocale, type LangMode } from "./i18n";
 import "./styles/app.css";
@@ -229,6 +233,8 @@ function DirFilterMenu({
 
 export default function App() {
   const { t, locale } = useI18n();
+  // 应用内更新：状态在 Rust（services/update_service.rs），App 持有唯一一份订阅
+  const update = useUpdate();
   const [status, setStatus] = useState<DesktopStatus | null>(null);
   /// 设置弹窗开关 + 当前分类（托盘「显示配对码」要能直接跳到配对分类）。
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1134,6 +1140,16 @@ export default function App() {
           </div>
         )}
 
+        {/* 应用内更新提醒：一行横幅，不弹窗、不遮内容、不抢焦点 */}
+        <UpdateBanner
+          snapshot={update.snapshot}
+          onCheck={update.check}
+          onDownload={update.download}
+          onInstall={update.install}
+          onDismiss={update.dismiss}
+          onRelaunch={update.relaunch}
+        />
+
         {/* 引导页 Skip 后的轻量横幅（对齐 macOS：只提示，不打断） */}
         {setupPhase === "banner" && (
           <div className="flex shrink-0 items-center gap-2 border-b border-warning/20 bg-warning/10 px-4 py-1.5">
@@ -1333,6 +1349,7 @@ export default function App() {
           onRegenerate={handleRegeneratePairing}
           onCopy={handleCopyCode}
           onClose={() => setSettingsOpen(false)}
+          update={update}
           onRunSetup={() => {
             SetupState.reset();
             setSettingsOpen(false);
@@ -1358,6 +1375,7 @@ function SettingsView({
   onCopy,
   onClose,
   onRunSetup,
+  update,
 }: {
   status: DesktopStatus | null;
   pairing: PairingInfo | null;
@@ -1370,6 +1388,8 @@ function SettingsView({
   onCopy: () => void;
   onClose: () => void;
   onRunSetup: () => void;
+  /// 更新状态（由 App 持有唯一一份订阅，避免重复监听事件）
+  update: ReturnType<typeof useUpdate>;
 }) {
   const { t, locale, langMode, setLangMode } = useI18n();
   const expiry = pairing?.expiresAt
@@ -1500,8 +1520,9 @@ function SettingsView({
               </section>
             )}
 
-            {/* ── 本机信息 ── */}
+            {/* ── 本机信息 + 版本与更新 ── */}
             {section === "machine" && (
+          <>
           <section className="rounded-lg border border-border bg-card p-3">
             <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.6px] text-muted-foreground">
               {t("set.machine")}
@@ -1519,6 +1540,67 @@ function SettingsView({
               <dd className="text-foreground">{t(`state.${runtimeState}`)}</dd>
             </dl>
           </section>
+
+          {/* 版本与更新：唯一入口就在设置里，不另开页面 */}
+          <section className="mt-3 rounded-lg border border-border bg-card p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <div className="text-[10px] font-semibold uppercase tracking-[0.6px] text-muted-foreground">
+                {t("update.title")}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 gap-1 px-2 text-[10px]"
+                disabled={!update.snapshot?.canCheck || update.busy}
+                onClick={() => void update.check()}
+              >
+                {update.snapshot?.phase === "checking" ? (
+                  <Loader2 size={10} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={10} />
+                )}
+                {update.snapshot?.phase === "checking" ? t("update.checking") : t("update.checkNow")}
+              </Button>
+            </div>
+            <dl className="grid grid-cols-[84px_1fr] gap-y-1.5 text-xs">
+              <dt className="text-muted-foreground">{t("update.version")}</dt>
+              <dd className="select-text font-mono text-foreground">
+                v{update.snapshot?.currentVersion || status?.version || "—"}
+              </dd>
+              <dt className="text-muted-foreground">{t("set.service")}</dt>
+              <dd className="text-foreground">
+                {update.snapshot?.phase === "unsupported"
+                  ? t("update.unsupported")
+                  : update.snapshot?.phase === "available"
+                    ? t("update.newVersion", { version: update.snapshot.available?.version ?? "" })
+                    : update.snapshot?.phase === "downloaded"
+                      ? t("update.downloaded", { version: update.snapshot.available?.version ?? "" })
+                      : update.snapshot?.phase === "up-to-date"
+                        ? t("update.upToDate")
+                        : update.snapshot?.phase === "checking"
+                          ? t("update.checking")
+                          : update.snapshot?.lastCheckedAt
+                            ? t("update.lastChecked", {
+                                time: new Date(update.snapshot.lastCheckedAt).toLocaleString(),
+                              })
+                            : t("update.neverChecked")}
+              </dd>
+            </dl>
+            {update.snapshot?.phase === "unsupported" && update.snapshot.unsupportedReason && (
+              <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                {update.snapshot.unsupportedReason}
+              </p>
+            )}
+            {update.snapshot?.devMode && (
+              <p className="mt-1.5 text-[10px] text-warning">{t("update.devMode")}</p>
+            )}
+            {update.snapshot?.phase === "error" && update.snapshot.error && (
+              <p className="mt-1.5 break-words text-[10px] text-destructive">
+                {t("update.errorLabel", { error: update.snapshot.error })}
+              </p>
+            )}
+          </section>
+          </>
             )}
 
             {/* ── 环境与 AI CLI（Node / NVM / 各智能体 CLI 的检测与安装引导）── */}
