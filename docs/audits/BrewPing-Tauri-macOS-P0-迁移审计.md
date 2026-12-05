@@ -227,3 +227,44 @@ BREWPING_HOME=/tmp/bp-p0-run BREWPING_PORT=18787 \
 | 7 | `/api/protocol/state` 缺失 | 当前无客户端消费 | 记录，P1 视需要 |
 | 8 | 关窗隐藏/托盘恢复未实机验证 | 可能有 macOS 焦点细节问题 | P1 人工验证 |
 | 9 | 本机无 claude / pi | 这两个 Agent 的 macOS 真实运行未验证 | 装好后再跑一次 §4 #5 |
+
+---
+
+# Review 修复附录（2026-12-05，分支 `fix/tauri-macos-p0-review`）
+
+本附录只记录**相对本文正文的变更**，避免正文与现状打架。逐项细节见
+`docs/audits/BrewPing-Desktop-自动更新-实施报告.md` 的「Review 修复」章节。
+
+| 审核问题 | 状态 | 关键落点 |
+|---|---|---|
+| 下载进度把 chunk 当累计量 | ✅ 已修 | `DownloadAccumulator` / `percent_of`（u128、钳位、total=0 不除零）；33 例更新单测 |
+| 发布工作流命令注入 | ✅ 已修 | tag 走 `env:`、正则校验、`git ls-remote` 存在性检查、`run:` 块零 `${{ }}`；静态检查脚本接入 CI |
+| 手动发布 checkout ref 不一致 | ✅ 已修 | 所有 job `ref: needs.guard.outputs.tag` + `git describe --exact-match` 断言 |
+| 新旧发布工作流抢 Release | ✅ 已修 | 桌面端 tag 改为 `desktop-vX.Y.Z`，旧 SwiftUI 保持 `vX.Y.Z`；历史 Release 不动 |
+| 正式平台配置未接入 Release | ✅ 已修 | release overlay 恢复 `com.brewping.desktop` + hardenedRuntime；显式 `--config` 双叠加；构建后断言 Bundle ID / 非 adhoc / 资产路径；静态配置校验进 CI |
+| 安装失败后 HTTP/mDNS 不恢复 | ✅ 已修 | 新增 `services/lifecycle.rs`（幂等启停）；检查/停服务/安装三段拆分；失败恢复、成功不恢复 |
+| 检查失败被当 24h 缓存 | ✅ 已修 | 仅成功落盘；失败走 10 分钟内存退避 |
+| `Downloaded` 未受保护 | ✅ 已修 | 纳入 `is_busy`、`check()` 冻结、新增 `reset()` + 「暂不安装」按钮 |
+
+## 对本文章节的修正
+
+- **§2 构建验证**：`cargo fmt --check` 仍为基线不通过（未做全仓格式化）；本轮新增/重写的文件单独 `rustfmt` 通过。
+- **§3 运行验证**：服务启停已从 setup 内联代码抽到 `services/lifecycle.rs`，因此「退出释放端口」之外的
+  「**停了再起**（同端口、不重复注册 mDNS）」现在也有单测覆盖（TC-LC-02/03/04）。
+- **§4 功能表 #10**：macOS 一键安装仍未实现（口径不变）。
+- **§9 P1 第 2 项**（正式 bundle id / Developer ID / 公证）：**配置与断言已就绪**（release overlay + 构建后校验），
+  但真实签名与公证仍未跑过，仍属未完成。
+- **测试数**：Rust 单测 368 → **389**（更新模块 16 → 33，新增生命周期 4）。
+
+## 本轮新增/修改文件（仅列与本附录相关）
+
+- 新增：`services/lifecycle.rs`、`Scripts/check-tauri-release-config.mjs`、`Scripts/check-workflow-injection.mjs`
+- 修改：`services/update_service.rs`、`src/lib.rs`、`tauri.release.conf.json`、`tauri.macos.conf.json`（去掉写死的 ad-hoc 身份）、
+  `Scripts/check-desktop-version.mjs`、`Scripts/updater-manifest.mjs`、`.github/workflows/{ci,release-desktop,release-mac}.yml`、
+  前端 `api/update.ts` / `lib/use-update.ts` / `components/update-banner.tsx` / `i18n/locales.ts` / `App.tsx`
+
+## 仍然成立的风险
+
+1. **OpenCode 交互式 PTY 阻塞项未解决**（本轮明确不做），Tauri macOS 版功能仍不等价于 SwiftUI 版；
+2. Windows 真实构建 / 更新器生命周期未验证；
+3. 正式签名、公证、更新公钥与 Secrets 均未就绪 → **不具备正式 Release 条件**（配置已就绪，凭据未就绪）。

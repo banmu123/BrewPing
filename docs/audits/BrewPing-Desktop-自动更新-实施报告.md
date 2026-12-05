@@ -216,3 +216,134 @@ Variables：无（版本从 `github.ref_name` 推导，并与三份文件比对�
 - Tauri 桌面端首次发布时，用户从官网 / GitHub Release 手动安装 `.dmg`；
 - 从**第二个** Tauri 版本起才走应用内更新；
 - 两套实现共用 `~/.brewping`：`device.json` / `pairing.json` 的读写兼容已在上一阶段落地并有单测守护（更新前后不改写这些文件）。
+
+---
+
+# Review 修复（2026-12-05，分支 `fix/tauri-macos-p0-review`）
+
+基线：`origin/feature/tauri-macos-unification-p0` 的 `b167ddd`。本轮只修审核问题，不重做桌面端、不开始 Agent Dock。
+
+## R1. 下载进度：chunk 被当成累计量（P1）
+
+**问题**：`TauriUpdaterBackend::download` 把官方回调的 `chunk: usize`（**本块长度**）直接上报成 `downloaded`，进度条永远在 1% 附近抖动。
+
+**修复**（`services/update_service.rs`）：
+- 新增 `DownloadAccumulator`：`saturating_add` 逐块累加，溢出只饱和不回绕；
+- 新增 `percent_of(downloaded, total) -> Option<u8>`：`u128` 中间量防 `×100` 溢出，钳位 0–100，`total=None/0` 返回 `None`（不确定进度，不除零）；
+- 真实后端的 `on_chunk` 闭包改为「累加后上报」；
+- 下载完成时统一写 `percent: 100`（即使服务器没给 total）。
+
+**新增测试**：TC-UP-17 多块累加 / 18 单调性 + 不超 100 / 19 total 未知 / 20 total=0 不除零 / 21 溢出饱和 / 22 完成必为 100%。
+
+> 测试期间发现真实缺陷：`percent_of` 原实现 `downloaded * 100` 在 `u64` 下溢出（`total` 接近 `u64::MAX` 时 panic），已改 `u128`。
+
+## R2. 发布工作流命令注入（P1）
+
+**问题**：`TAG="${{ github.event.inputs.tag || github.ref_name }}"` 把外部输入直接插进 shell；后续 job 还有多处 `${{ needs... }}` 拼进 `run:`。
+
+**修复**（`.github/workflows/release-desktop.yml` 重写）：
+- 所有外部输入只出现在 `env:`，脚本内用 `"$RAW"` / `"$TAG"` 引用；
+- tag 用 `grep -Eq '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$'` 严格校验（拒绝空值、换行、空格、元字符、其他前缀）；
+- `git ls-remote --exit-code --tags origin "refs/tags/$TAG"` 确认 tag **真实存在于远程**；
+- 校验通过后才写 `GITHUB_OUTPUT`；下游 job 一律 `env: TAG: ${{ needs.guard.outputs.tag }}`，`run:` 里不再出现 `${{ }}`；
+- 新增静态检查 `Scripts/check-workflow-injection.mjs`（扫描所有工作流的 `run:` 块），已接入 `hygiene` job。
+
+## R3. 手动发布 checkout ref 不一致（P1）
+
+**问题**：允许输入 tag，但各 job 仍 checkout 当前 branch —— 可能把分支代码发布成历史 tag。
+
+**修复**：
+- 触发方式收敛为 tag push（`desktop-v*`）或 `workflow_dispatch`（**必填** tag 输入）；
+- `guard` 校验 tag 存在 + 版本一致（`check-desktop-version.mjs "$TAG"`）；
+- `macos` / `windows` / `manifest` 全部 `ref: ${{ needs.guard.outputs.tag }}`，并新增「Assert checked-out revision」步骤：打印 SHA + `git describe --tags --exact-match` 必须等于目标 tag，否则 `::error` 失败。
+
+## R4. 新旧发布工作流抢同一个 Release（P1）
+
+**修复**：**tag 命名分离**
+- 旧 SwiftUI macOS：`vX.Y.Z`（`release-mac.yml` 触发器保持 `v*` 不变，仅在文件头补发布边界说明）；
+- Tauri 桌面（macOS + Windows）：`desktop-vX.Y.Z`（`release-desktop.yml` 只监听 `desktop-v*`）。
+
+两者前缀不同 → 不会对同一个 tag 抢建 Release。历史已发布的 `v*` Release 与下载链接一字未改；`Scripts/check-desktop-version.mjs` 与 `Scripts/updater-manifest.mjs` 均已支持 `desktop-` 前缀（并对非法 tag 直接报错）。
+
+## R5. 正式平台配置未接入 Release 构建（P1）
+
+**问题**：release workflow 只传 release overlay；且 `tauri.macos.conf.json` 里是 P0 测试 Bundle ID。
+
+**修复**：
+- `tauri.release.conf.json` 增加 `identifier: com.brewping.desktop` + `bundle.macOS.hardenedRuntime: true`（公证前提）；
+- macOS / Windows 构建显式叠加两份配置：`--config src-tauri/tauri.<platform>.conf.json --config src-tauri/tauri.release.conf.json`（已实测 CLI 支持多次 `--config`，按顺序覆盖）；
+- 新增 `Scripts/check-tauri-release-config.mjs`：按 Tauri 合并语义（对象深合并、数组替换）复算三层配置，断言正式 ID / app+dmg / 13.0 / icns / NSIS+MSI / 安装目录可选 / 中英语言 / ico / updater 开关 / 固定更新源；并断言**测试构建**仍用 `p0test` 且不产 updater 产物。**不需要任何签名密钥**，已接入 CI `hygiene`。
+- 构建后断言（workflow 内）：`.app` 的 `CFBundleIdentifier == com.brewping.desktop`、`codesign` 输出**不得含 adhoc**、`.app.tar.gz` + `.sig` + `.dmg` 存在；Windows 断言 `-setup.exe` + `.sig` + `.msi` 存在。
+
+**本机实测（一次性密钥，随后删除）**：`--config macos --config release` 构建结果 —— Bundle ID `com.brewping.desktop`、`LSMinimumSystemVersion 13.0`、`codesign flags=0x10002(adhoc,runtime)`（hardened runtime 生效）、`BrewPing.app.tar.gz` 9.1 MB + `.sig` 408 B 生成成功。
+
+> 注：`bundle.createUpdaterArtifacts=true` 且 `plugins.updater.pubkey` 为空时，Tauri 会在**打包末尾**报 `failed to decode pubkey` 并失败 —— fail-closed，符合「没有公钥不许假装能更新」的要求。首次真实发布前必须填公钥。
+
+## R6. 安装失败后 HTTP / mDNS 不恢复（P1）
+
+**问题**：`prepare_for_update()` 在数据检查阶段就停了服务；安装失败但进程还活着时，手机端再也连不上。
+
+**修复**：
+- 新增 `services/lifecycle.rs`：`start_services` / `stop_services` 的**唯一实现**，两道幂等闸门（`server_handle.is_some()` 直接返回；`mdns` 槽位已占则不重复注册）；端口沿用 `http_port` 现值，恢复后不变；
+- 更新流程拆成三段：`PreInstallHook`（**只**做数据目录可写 + device/pairing 可读，不停服务）→ `SuspendHook`（停 HTTP/mDNS）→ `install()`；
+- 失败路径（install 失败 / after_install 失败）调用 `ResumeHook` 恢复；成功路径**不**恢复（macOS relaunch、Windows 交给安装器）；
+- `lib.rs` 的开机启动与失败恢复走同一个 `start_services_with_ui`，不会出现「恢复时少注册 mDNS」的分叉。
+
+**新增测试**：TC-LC-01 启停状态翻转 / 02 重复 start 幂等（端口不漂移）/ 03 停→起同端口且能 accept / 04 重复 stop 幂等；TC-UP-29 数据检查失败**不**停服务 / 30 安装失败恢复一次 / 31 成功不恢复 / 32 重启失败也恢复 / 33 重复恢复不起第二套。
+
+## R7. 检查失败被当成 24h 成功缓存（P2）
+
+**修复**：只有 `up-to-date` / `available` 才调 `mark_checked()` 并落盘 `lastCheckedAt`；失败只记内存 `last_failure` + `FAILURE_BACKOFF = 10min` 自动退避（不落盘）。
+
+**新增测试**：TC-UP-23 成功缓存跳过自动检查 / 24 失败不落盘 + 退避到期重试 / 25 重启后不被上次失败挡住 / 26 手动检查永远绕过。
+
+## R8. `Downloaded` 未被保护（P2）
+
+**修复**：
+- `UpdatePhase::is_busy()` 纳入 `Downloaded` → `canCheck=false`，`check()` 直接返回当前快照（不清 `available`、不覆盖 pending）；
+- 新增 `UpdateManager::reset()` + `update_reset` 命令 + 后端 `clear()`：显式放弃本次更新（清 pending 与已下载字节），是「下载完成后想重新检查」的唯一出口之一；`dismissedVersion` 保留；
+- 前端横幅在「已下载」态新增「暂不安装」按钮（调用 reset）。
+
+**新增测试**：TC-UP-27 下载后重查不改状态 / 28 reset 解锁且保留 dismissed。
+
+## R9. CI（§十一）
+
+- 保留 Swift / iOS / watchOS / Android / Windows 全部既有 job；macOS Tauri job 保留并增强；
+- macOS job 增加 job 级隔离：`BREWPING_HOME=${{ runner.temp }}/brewping-ci-home`、`BREWPING_PORT=18787`；
+- 新增「Tauri test bundle」步骤：不带任何签名 Secret 打包，断言 Bundle ID 为 `com.brewping.desktop.p0test` 且**不产** updater 产物；
+- `hygiene` job 增加三项静态门禁：桌面版本一致性、发布配置解析、工作流注入扫描。
+
+## R10. 本轮测试结果与验证结论
+
+| 项 | 结果 |
+|---|---|
+| `npm ci` / `tsc` / `vite build` | ✅ 通过 |
+| `cargo test --locked --no-fail-fast` | ✅ **389 passed / 0 failed / 1 ignored**（上一轮 368） |
+| 其中更新模块 | ✅ **33 例**（上一轮 16） |
+| 其中服务生命周期 | ✅ **4 例**（新增） |
+| `cargo check --locked --all-targets` | ✅ 无 error/warning |
+| `cargo build --release --locked` | ✅ 通过 |
+| macOS `.app`（测试配置，无密钥） | ✅ Bundle ID `com.brewping.desktop.p0test`，无 updater 产物 |
+| macOS `.app`（正式配置 + 一次性密钥） | ✅ Bundle ID `com.brewping.desktop`、13.0、hardened runtime、`.app.tar.gz` + `.sig` |
+| macOS `.dmg` | ✅ 10 MB（仍用 `hdiutil` 兜底：本机 `create-dmg` 被 PATH 上的 grep shim 打断，属环境问题） |
+| Windows 真实构建 | ❌ **未验证**（本机 macOS）。CI 会构建 NSIS + MSI，但尚未跑过 runner |
+
+## R11. 仍然缺失 / 未验证（不夸大）
+
+1. `plugins.updater.pubkey` **仍为空** → 应用内更新仍是 `unsupported`；正式发布前必须由维护者生成并填入（密钥生成方法见 §5）。
+2. GitHub Secrets（更新签名 / Apple 证书 / 公证 / 可选 Authenticode）**仍未配置**。
+3. `release-desktop.yml` 与新增 CI 步骤**尚未在真实 runner 上跑过**（未推送、未建 PR）。
+4. Windows 更新器生命周期（`app.exit(0)` → 安装器接管）仍未真机验证；Windows MSI 虽保留在构建里，但**不作为**更新渠道（manifest 只指向 NSIS）。
+5. macOS 安装路径权限（`.app` 不在可写位置）未真机验证。
+6. 正式签名/公证未验证：本机只有 ad-hoc（测试构建与一次性密钥验证均不代表 Developer ID + 公证已跑通）。
+
+## R12. OpenCode PTY 阻塞项（仍然存在）
+
+与上一轮结论一致：SwiftUI 版 OpenCode 走 `forkpty` 交互会话（等 `Ask anything`、bracketed paste、回显确认），Tauri 版是 headless `opencode run`。**本轮未改动，也未宣称解决**；在 PTY 迁移完成前，Tauri macOS 版不能替代正式 Mac 版。
+
+## R13. 下一阶段建议
+
+1. 填 `pubkey` + 配 Secrets，先 `workflow_dispatch` 跑一次 dry-run（可临时跳过 `undraft`），拿到真实 `latest.json`；
+2. 用 desktop-v0.2.0 发第一个"必须手动安装"的正式版，再验证第二个版本的应用内更新（macOS + Windows 各一台真机）；
+3. 单独排期 OpenCode PTY（`portable-pty` spike 先行）；
+4. 后续再评估 Agent Dock / 全局快捷键等（本轮不做）。
