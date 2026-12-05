@@ -52,6 +52,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,37 +63,45 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: Resolve and validate tag
         id: resolve
-        # 外部输入只出现在 env 里；脚本内用 "$RAW" 引用，永远不会被当成代码解析。
+        # 外部输入只出现在 env 里；用共享的纯逻辑脚本解析（单测覆盖「从分支
+        # 启动、输入更早 tag」的场景），避免任何 shell 插值。
         env:
           RAW_INPUT: ${{ inputs.tag }}
           RAW_REF: ${{ github.ref_name }}
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            RAW="$RAW_INPUT"
-          else
-            RAW="$RAW_REF"
-          fi
-          # 只允许 desktop-vX.Y.Z —— 拒绝空值、换行、空格、shell 元字符、其他前缀
-          if ! printf '%s' "$RAW" | grep -Eq '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::非法 tag：'$RAW'（要求 desktop-vX.Y.Z，例如 desktop-v0.2.0）"
-            exit 1
-          fi
-          TAG="$RAW"
-          VERSION="${TAG#desktop-v}"
-          # tag 必须真实存在于远程（防止在分支上手填一个不存在的版本号）
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+          node Scripts/resolve-release-tag.mjs
+          TAG=$(grep '^tag=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)
+          # tag 必须真实存在于远程；取 peeled commit SHA（annotated tag 也能对上）
+          SHA=$(git ls-remote --exit-code --tags origin "refs/tags/$TAG^{}" | awk '{print $1}' | head -1)
+          if [ -z "$SHA" ]; then
             echo "::error::远程不存在 tag $TAG；请先 git tag $TAG && git push origin $TAG"
             exit 1
           fi
-          echo "目标 tag: $TAG（版本 $VERSION）"
-          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
-          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Check versions against tag
+          echo "目标 tag: $TAG / commit SHA: $SHA"
+          printf 'sha=%s\n' "$SHA" >> "$GITHUB_OUTPUT"
+      - name: Checkout TARGET tag (not the dispatch ref)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert target SHA and version from TAG source
         env:
+          EXPECTED_SHA: ${{ steps.resolve.outputs.sha }}
           TAG: ${{ steps.resolve.outputs.tag }}
-        run: node Scripts/check-desktop-version.mjs "$TAG"
+        run: |
+          set -euo pipefail
+          ACTUAL=$(git rev-parse HEAD)
+          echo "checked-out SHA: $ACTUAL"
+          echo "expected SHA:    $EXPECTED_SHA"
+          [ "$ACTUAL" = "$EXPECTED_SHA" ] || {
+            echo "::error::checkout 的 commit 与目标 tag 不一致（拒绝把分支代码发到历史 tag）"
+            exit 1
+          }
+          # 三处版本必须来自目标 tag 的源码，而不是 dispatcher 选中的分支
+          node Scripts/check-desktop-version.mjs "$TAG"
       - name: Check resolved Tauri release config
         run: node Scripts/check-tauri-release-config.mjs
 
@@ -338,12 +347,18 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v5
         with:
+          pattern: updater-fragment-*
           path: fragments
+          # 关键：默认会解到 artifact 同名子目录，manifest 工具扫不到；
+          # merge-multiple 直接平铺成 fragments/darwin.json + windows.json。
+          # （工具本身也递归兼容子目录结构，并有重复片段检测。）
+          merge-multiple: true
       - name: Merge latest.json
         run: |
           set -euo pipefail
           node Scripts/updater-manifest.mjs merge \
             --dir fragments \
+            --tag "$TAG" \
             --version "$VERSION" \
             --out dist/latest.json
           cat dist/latest.json
@@ -364,5 +379,26 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "$TAG" dist/latest.json --clobber
-          # 两个平台资产 + 完整 manifest 都在了，才让 Stable 客户端看见
-          gh release edit "$TAG" --draft=false
+          # 两个平台资产 + 完整 manifest 都在了，才让 Stable 客户端看见。
+          # 显式 --latest=true：全局 Latest 指针必须归 Tauri Stable。
+          gh release edit "$TAG" --draft=false --prerelease=false --latest=true
+
+      - name: Verify Stable update channel
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # releases/latest 是全仓库共享的：SwiftUI 的 v* 发布若抢占 Latest，
+          # Tauri 客户端就会拿到没有 latest.json 的 Release。
+          LATEST=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')
+          echo "releases/latest -> $LATEST（目标 $TAG）"
+          case "$LATEST" in
+            desktop-v*) ;;
+            *) echo "::error::Latest Release 不是 Tauri 桌面版（$LATEST），Stable 更新渠道被抢占"; exit 1 ;;
+          esac
+          [ "$LATEST" = "$TAG" ] || {
+            echo "::error::Latest Release $LATEST 不是本次发布的 $TAG"; exit 1; }
+          gh api "repos/$GH_REPO/releases/latest" --jq '.assets[].name' | grep -qx 'latest.json' || {
+            echo "::error::Latest Release 缺少 latest.json"; exit 1; }
+          echo "✓ Stable 更新源指向 $TAG 且包含 latest.json"
