@@ -130,6 +130,8 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Erro
                 let _ = app.emit("refresh-agents", ());
             }
             "quit" => {
+                // 先停 HTTP / mDNS，再退出：菜单栏「退出」是用户明确要求关掉后台服务。
+                crate::shutdown_services(app);
                 app.exit(0);
             }
             _ => {}

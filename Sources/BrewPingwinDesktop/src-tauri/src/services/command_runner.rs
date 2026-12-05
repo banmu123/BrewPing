@@ -361,6 +361,17 @@ pub async fn execute_agent_command(
                 cmd.env("PATH", format!("{};{}", extra, path));
             }
         }
+        #[cfg(not(windows))]
+        {
+            // macOS：GUI 进程从 Finder 启动时 PATH 只有 /usr/bin:/bin:…，
+            // nvm / Homebrew / npm -g 装的 CLI 全都不在。与 Swift
+            // `SystemCommand.run(additionalPATHEntries:)` 一样**前置**注入
+            // （`#!/usr/bin/env node` 的 shim 必须优先解析到匹配的运行时）。
+            if let Ok(path) = std::env::var("PATH") {
+                let extra = crate::services::agent_discovery::extra_path_dirs().join(":");
+                cmd.env("PATH", format!("{}:{}", extra, path));
+            }
+        }
 
         // ★ 不留控制台窗口：CLI 多为 .cmd 包装，未加标志时每条命令弹一个黑窗。
         crate::services::proc::hide_console(&mut cmd);

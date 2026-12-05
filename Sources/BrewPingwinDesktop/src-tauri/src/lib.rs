@@ -20,7 +20,9 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 
-const DEFAULT_PORT: u16 = 8787;
+/// 默认 HTTP 端口。与 SwiftUI 正式版一致（8787）；可用 `BREWPING_PORT` 覆盖（测试隔离）。
+/// 真实取值一律走 [`services::paths::port`]。
+const DEFAULT_PORT: u16 = services::paths::DEFAULT_PORT;
 
 /// 三段式运行时状态。UI / 托盘用它来判断指示灯颜色与文案。
 ///
@@ -49,6 +51,9 @@ pub struct DesktopCore {
     pub http_port: Arc<RwLock<u16>>,
     pub mdns_running: Arc<RwLock<bool>>,
     pub server_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
+    /// mDNS 广播实例。**不再 `mem::forget`**：退出时要能真正停掉（否则菜单栏
+    /// 退出后 Dock/Bonjour 侧的记录会残留一段时间）。
+    pub mdns: Arc<tokio::sync::Mutex<Option<services::mdns_broadcast::MdnsBroadcaster>>>,
     pub lan_ip: Arc<RwLock<String>>,
     pub terminal: TerminalManager,
     /// 三段式运行时状态。
@@ -86,8 +91,19 @@ pub struct PairingInfo {
 /// `code` 可选：iPhone 端打开链接时如果带 code 会直接发起配对；不带则弹 pair sheet。
 /// 与 macOS `DesktopCore.pairingURL(code:)` 的字段与顺序保持一致。
 ///
-/// `osType` 固定为 `windows`：iPhone 端据此把设备标成 Windows，
-/// 而不是回落成默认的 Mac（见 `ios/BrewPing/PairingURLHandler.swift`）。
+/// `osType` 按平台给出：macOS 发 `mac`、Windows 发 `windows`
+/// （iPhone 端据此把设备标成正确的类型，而不是回落成默认的 Mac；见
+/// `ios/BrewPing/PairingURLHandler.swift` 与 `DeviceOSType.parse`）。
+fn pairing_os_type() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
 fn pairing_url(
     lan_ip: &str,
     port: u16,
@@ -100,11 +116,12 @@ fn pairing_url(
     }
     let encode = services::pairing_store::percent_encode;
     let mut url = format!(
-        "brewping://pair?host={}&port={}&deviceId={}&name={}&osType=windows",
+        "brewping://pair?host={}&port={}&deviceId={}&name={}&osType={}",
         encode(lan_ip),
         port,
         encode(device_id),
-        encode(device_name)
+        encode(device_name),
+        pairing_os_type()
     );
     if let Some(code) = code {
         if !code.is_empty() {
@@ -1247,10 +1264,19 @@ pub fn run() {
         services::single_instance::focus_existing();
         return;
     }
-
+    // 端口：默认 8787（与 SwiftUI 正式版一致），`BREWPING_PORT` 可覆盖（测试隔离）。
+    // 在 setup 内部读取：闭包必须 'static，不能借用外部的局部变量。
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+            let port = services::paths::port();
+            if services::paths::is_isolated() {
+                log::warn!(
+                    "运行在隔离数据目录（{}），端口 {} —— 不会触碰正式版的 ~/.brewping 与 8787",
+                    services::paths::brewping_dir().display(),
+                    port
+                );
+            }
             // 启动耗时埋点：dev 模式（npm run tauri dev）stderr 可见。
             // 用途：量化「主线程 setup 阻塞时长」——agent 探测挪后台后，
             // 这一项应从数秒级降到百毫秒级（正是白屏+「无响应」的根因）。
@@ -1271,6 +1297,21 @@ pub fn run() {
                 lan_ip
             );
 
+            // 第二个实例通过本地 socket 请求「显示主窗口」时执行（仅 macOS 路径）。
+            {
+                let handle = app.handle().clone();
+                services::single_instance::set_show_handler(move || {
+                    let h = handle.clone();
+                    // 窗口操作必须在主线程做（Tauri 的 window API 有线程约束）
+                    let _ = h.clone().run_on_main_thread(move || {
+                        if let Some(window) = h.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    });
+                });
+            }
             // 🚨 Discover agents —— **绝不能在主线程同步跑**。
             //
             // Tauri 2 的窗口在本 setup hook **之前**就已创建（tauri 2.11.5
@@ -1322,7 +1363,7 @@ pub fn run() {
             let app_state = AppState {
                 identity: identity.clone(),
                 lan_ip: lan_ip.clone(),
-                port: DEFAULT_PORT,
+                port,
                 agents: Arc::new(RwLock::new(agents.clone())),
                 default_agent: Arc::new(RwLock::new(default_agent.clone())),
                 conversations: conversations.clone(),
@@ -1339,8 +1380,9 @@ pub fn run() {
 
             let core = DesktopCore {
                 state: app_state.clone(),
-                http_port: Arc::new(RwLock::new(DEFAULT_PORT)),
+                http_port: Arc::new(RwLock::new(port)),
                 mdns_running: Arc::new(RwLock::new(false)),
+                mdns: Arc::new(tokio::sync::Mutex::new(None)),
                 server_handle: Arc::new(RwLock::new(None)),
                 lan_ip: Arc::new(RwLock::new(lan_ip.clone())),
                 terminal: terminal.clone(),
@@ -1356,6 +1398,7 @@ pub fn run() {
             let port_handle = core.http_port.clone();
             let server_handle = core.server_handle.clone();
             let mdns_flag = core.mdns_running.clone();
+            let mdns_slot = core.mdns.clone();
             let runtime_state_handle = core.runtime_state.clone();
 
             app.manage(core);
@@ -1365,6 +1408,18 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 use tauri::window::Color;
                 let _ = window.set_background_color(Some(Color(0xFB, 0xF8, 0xF4, 0xFF)));
+            }
+
+            // macOS：与 SwiftUI 正式版一致（`LSUIElement=true`）—— 菜单栏常驻、
+            // 不进 Dock、不参与 ⌘Tab。窗口在启动时主动 show + focus 一次，
+            // 因为 Accessory 进程不会被 AppKit 自动拉到最前。
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
 
             // 🚨 agent 探测挪到后台（原因见上方 setup 开头的长注释）：
@@ -1429,7 +1484,7 @@ pub fn run() {
 
             // Setup system tray FIRST so TrayHandles are registered before async task
             services::tray::setup_system_tray(app.handle())?;
-            services::tray::update_tray_status(app.handle(), "正在启动…", DEFAULT_PORT, &device_name, &lan_ip);
+            services::tray::update_tray_status(app.handle(), "正在启动…", port, &device_name, &lan_ip);
             // 若上次会话留下了未过期的配对码，保持托盘同步（不主动生成新码）。
             services::tray::update_tray_pairing(app.handle(), app_state.pairing.current_code().as_deref());
 
@@ -1450,7 +1505,7 @@ pub fn run() {
 
                 match services::http_server::start_server(
                     state_for_server.clone(),
-                    DEFAULT_PORT,
+                    port,
                     lan_for_server,
                 )
                 .await
@@ -1509,7 +1564,11 @@ pub fn run() {
                         );
                         let _ = handle.emit("runtime-state-changed", "online");
 
-                        std::mem::forget(mdns);
+                        // 存进 DesktopCore 而不是 mem::forget：退出时要能 stop()，
+                        // 否则 mDNS 记录会残留到 daemon 自己超时。
+                        if mdns_ok {
+                            *mdns_slot.lock().await = Some(mdns);
+                        }
                     }
                     Err(e) => {
                         log::error!("HTTP server failed: {}", e);
@@ -1607,26 +1666,70 @@ pub fn run() {
             delete_pi_provider,
             activate_pi_provider,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // 退出路径（Cmd+Q / 托盘「退出」/ app.exit）统一停一次后台服务：
+            // HTTP accept 循环与 mDNS 广播都要显式收尾，不能靠进程被回收。
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                shutdown_services(app);
+            }
+        });
+}
+
+/// 优雅停止后台服务：HTTP accept 循环 + mDNS 广播。
+///
+/// 退出路径共用（托盘「退出」、`Cmd+Q`、`app.exit`）。
+/// HTTP 任务与 mDNS daemon 都是后台线程/任务：不显式停止的话，进程被回收前
+/// 它们仍会占着端口与 Bonjour 记录（重启用时可能连到"还没散场"的旧记录）。
+pub fn shutdown_services(app: &tauri::AppHandle) {
+    let Some(core) = app.try_state::<DesktopCore>() else {
+        return;
+    };
+    let server = core.server_handle.clone();
+    let mdns = core.mdns.clone();
+    let runtime = core.runtime_state.clone();
+    tauri::async_runtime::block_on(async move {
+        if let Some(handle) = server.write().await.take() {
+            handle.abort();
+        }
+        if let Some(mut broadcaster) = mdns.lock().await.take() {
+            broadcaster.stop();
+        }
+    });
+    if let Ok(mut state) = runtime.write() {
+        *state = RuntimeState::Offline;
+    }
+    log::info!("后台服务已停止（HTTP + mDNS）");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pairing_url;
+    use super::{pairing_os_type, pairing_url};
 
-    // TC-LB-01  配对深链必须带上 osType=windows
+    // TC-LB-01  配对深链必须带上 osType，且与当前平台一致
     //
     // 不带的话 iPhone 只能猜，会把 Windows 主机在设备列表里标成 Mac
     // （iOS 侧回落到 `DeviceOSType.parse(nil) == .mac`）。
+    // macOS 版必须发 `mac`，否则 Mac 会被标成 "Win"。
     #[test]
-    fn pairing_url_declares_windows_os_type() {
-        let url = pairing_url("192.168.3.93", 8787, "bp_win_8e0c3402", "DESKTOP-T9KL6K9", Some("881989"))
+    fn pairing_url_declares_platform_os_type() {
+        let url = pairing_url("192.168.3.93", 8787, "bp_mac_8e0c3402", "MacBook-Pro", Some("881989"))
             .expect("lan_ip/port 合法时必须给出 URL");
         assert!(url.starts_with("brewping://pair?"), "URL 前缀不对: {url}");
-        assert!(url.contains("osType=windows"), "必须声明主机类型: {url}");
+        assert!(
+            url.contains(&format!("osType={}", pairing_os_type())),
+            "必须声明主机类型（当前平台 {}）: {url}",
+            pairing_os_type()
+        );
+        if cfg!(target_os = "macos") {
+            assert!(url.contains("osType=mac"), "macOS 必须发 mac: {url}");
+        }
+        if cfg!(windows) {
+            assert!(url.contains("osType=windows"), "Windows 必须发 windows: {url}");
+        }
         assert!(url.contains("host=192.168.3.93"));
-        assert!(url.contains("deviceId=bp_win_8e0c3402"));
+        assert!(url.contains("deviceId=bp_mac_8e0c3402"));
         assert!(url.ends_with("&code=881989"), "code 排最后: {url}");
     }
 

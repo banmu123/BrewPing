@@ -21,7 +21,7 @@ use super::command_runner;
 use super::conversation_store::ConversationStore;
 use super::device_identity::DeviceIdentity;
 use super::model_prefs::ModelPrefs;
-use super::pairing_store::{AuthDecision, PairingStore};
+use super::pairing_store::{AuthDecision, ExchangeOutcome, PairingStore};
 use super::terminal_state::{OutputType, TerminalManager};
 use super::workdir_prefs::WorkdirPrefs;
 
@@ -339,6 +339,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/status", get(handle_status))
         .route("/api/agents", get(handle_agents))
         .route("/api/agents/default", post(handle_set_default_agent))
+        // 手表端切 Agent（`ios/BrewPing/WatchConnectivityManager.swift` 会 POST 这个路径）。
+        // SwiftUI 正式版有、Windows 版缺失 → 手表切 Agent 会 404。语义与
+        // `POST /api/agents/default` 相同：只换「新对话的默认 Agent」。
+        .route("/api/agents/{agent_id}/switch", post(handle_switch_agent))
         .route("/api/agents/{agent_id}/models", get(handle_agent_models))
         .route("/api/agents/models/default", post(handle_set_default_model))
         .route("/api/agents/workdir", post(super::folder_api::handle_set_agent_workdir))
@@ -419,7 +423,15 @@ pub async fn start_server(
         log::info!("HTTP server bound to {} (port {})", addr, bound_port);
 
         let handle = tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router).await {
+            // `into_make_service_with_connect_info` 让 handler 能拿到**内核给的**
+            // 对端地址（`ConnectInfo<SocketAddr>`）—— 配对限速按来源分桶必须用它，
+            // 绝不能信任请求头里的任何自报地址（可伪造）。
+            if let Err(e) = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
                 log::error!("HTTP server error: {}", e);
             }
         });
@@ -619,6 +631,57 @@ async fn handle_set_default_agent(
         command_id: None,
         error: None,
     })
+}
+
+/// POST /api/agents/{id}/switch —— 手表端切 Agent（iOS `POST /api/agents/<id>/switch`）。
+///
+/// 语义与 SwiftUI 正式版 `agentSwitchResponse` 一致：
+/// - 未知 Agent → 404 `{"success":false,"error":"unknown agent: …"}`；
+/// - 成功 → 200 `{"success":true,"activeAgent":"<id>"}`。
+///
+/// 只改「新对话的默认 Agent」，已存在的对话各自绑定的 agent 不变
+/// （多对话语义，与 `POST /api/agents/default` 同源）。
+async fn handle_switch_agent(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Response {
+    if agent_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"success": false, "error": "agentId is required"})),
+        )
+            .into_response();
+    }
+    let known = state
+        .agents
+        .read()
+        .await
+        .iter()
+        .any(|a| a.id == agent_id);
+    // Agent 列表在后台探测完成前是空的：用目录兜底，避免「刚启动就切 Agent」被误判 404。
+    let known = known
+        || crate::services::agent_discovery::catalog_definition(&agent_id).is_some();
+    if !known {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "success": false,
+                "error": format!("unknown agent: {agent_id}")
+            })),
+        )
+            .into_response();
+    }
+
+    {
+        let mut default = state.default_agent.write().await;
+        *default = agent_id.clone();
+    }
+    log::info!("Active agent switched to: {agent_id} (via /api/agents/{agent_id}/switch)");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"success": true, "activeAgent": agent_id})),
+    )
+        .into_response()
 }
 
 /// POST /api/session/start —— 等价于「创建新对话并激活」（方案 §7.3 声明的
@@ -1009,7 +1072,14 @@ async fn handle_discovery_refresh(
 /// 响应：`{"success": true, "token": "<64 位 hex>", "deviceId": "...", "deviceName": "..."}`
 ///
 /// 注意：这是**唯一**不需要鉴权头的业务接口（见 `auth_middleware`）。
-async fn handle_pair(State(state): State<AppState>, Json(body): Json<PairBody>) -> Response {
+async fn handle_pair(
+    State(state): State<AppState>,
+    // 必选提取器：来源地址必须来自内核（见 `start_server` 的
+    // `into_make_service_with_connect_info`）。测试全部走真实 TCP，
+    // 因此这里没有「本地直调 handler」的调用方。
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    Json(body): Json<PairBody>,
+) -> Response {
     if body.code.trim().is_empty() {
         return json_response(
             400,
@@ -1022,30 +1092,48 @@ async fn handle_pair(State(state): State<AppState>, Json(body): Json<PairBody>) 
 
     // 配对码一次性且 10 分钟过期：换不到就说明码错了或已失效，
     // 不区分这两种情况，避免给暴力枚举提供反馈。
-    let Some(token) = state.pairing.exchange(&body.code) else {
-        return json_response(
+    //
+    // 来源地址来自内核（ConnectInfo），按来源 + 全局双层限速；被冷却时回 429
+    // + Retry-After，且**不透露**是码错还是限速（与 SwiftUI 正式版同契约）。
+    let source = peer.ip().to_string();
+    match state.pairing.exchange_from(&body.code, Some(&source)) {
+        ExchangeOutcome::RateLimited { retry_after_secs } => {
+            let mut resp = json_response(
+                429,
+                serde_json::json!({
+                    "success": false,
+                    "error": "too many pairing attempts, retry later"
+                }),
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert("retry-after", value);
+            }
+            resp
+        }
+        ExchangeOutcome::InvalidCode => json_response(
             401,
             serde_json::json!({
                 "success": false,
                 "error": "invalid or expired pairing code"
             }),
-        );
-    };
+        ),
+        ExchangeOutcome::Token(token) => {
+            // 配对码此刻已被消费（一次性）。UI 层靠这条通知得知「有设备配对成功」，
+            // 否则 Setup Wizard 终步只会看到 QR 消失（url=nil）而没有任何成功反馈
+            //（对齐 macOS 15c9819：NotificationCenter → pairingSuccessCount）。
+            command_runner::emit(&state, "device-paired", serde_json::json!({}));
 
-    // 配对码此刻已被消费（一次性）。UI 层靠这条通知得知「有设备配对成功」，
-    // 否则 Setup Wizard 终步只会看到 QR 消失（url=nil）而没有任何成功反馈
-    //（对齐 macOS 15c9819：NotificationCenter → pairingSuccessCount）。
-    command_runner::emit(&state, "device-paired", serde_json::json!({}));
-
-    json_response(
-        200,
-        serde_json::json!({
-            "success": true,
-            "token": token,
-            "deviceId": state.identity.device_id,
-            "deviceName": super::device_identity::get_device_name(),
-        }),
-    )
+            json_response(
+                200,
+                serde_json::json!({
+                    "success": true,
+                    "token": token,
+                    "deviceId": state.identity.device_id,
+                    "deviceName": super::device_identity::get_device_name(),
+                }),
+            )
+        }
+    }
 }
 
 // ─── Approval (授权确认) ─────────────────────────────────────────────────────
@@ -1379,6 +1467,30 @@ mod tests {
             port,
             state,
             _handle: handle,
+        }
+    }
+
+    /// 写一个「桩 CLI」脚本：Windows 写成 `.cmd`，macOS/Linux 写成可执行 `sh`。
+    ///
+    /// 两套 body 都传进来，各平台只用自己那份 —— 这样同一条执行链（spawn →
+    /// 流式增量 → 终态落库）在两个平台上都能被真实覆盖，而不是把测试整体
+    /// 用 `cfg(windows)` 关掉（那样 macOS 上「消息能不能发出去」就没人验了）。
+    fn write_stub(tag: &str, sh_body: &str, cmd_body: &str) -> std::path::PathBuf {
+        #[cfg(windows)]
+        {
+            let path =
+                std::env::temp_dir().join(format!("brewping-{tag}-{}.cmd", uuid::Uuid::new_v4()));
+            std::fs::write(&path, cmd_body.as_bytes()).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path =
+                std::env::temp_dir().join(format!("brewping-{tag}-{}.sh", uuid::Uuid::new_v4()));
+            std::fs::write(&path, format!("#!/bin/sh\n{sh_body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
         }
     }
 
@@ -1773,9 +1885,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn message_roundtrip_completes() {
         let srv = spawn_server().await;
-        // 回声 bat：忽略参数，输出固定标记（bat 会经 cmd.exe 启动，参数不可靠是既知坑）
-        let bat = std::env::temp_dir().join(format!("brewping-ht08-echo-{}.cmd", uuid::Uuid::new_v4()));
-        std::fs::write(&bat, b"@echo ECHOED-RESPONSE\r\n").unwrap();
+        // 回声桩：忽略参数，输出固定标记（.cmd 会经 cmd.exe 启动，参数不可靠是既知坑）
+        let bat = write_stub("ht08-echo", "echo ECHOED-RESPONSE\n", "@echo ECHOED-RESPONSE\r\n");
         srv.state.agents.write().await[0] = crate::services::agent_discovery::AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),
@@ -2542,11 +2653,20 @@ mod tests {
         let srv = spawn_server().await;
         let (code, v) = get(srv.port, "/api/folders/roots");
         assert_eq!(code, 200);
-        assert_eq!(v["platform"], "windows", "platform 必须是 windows（不是 win32）");
-        assert_eq!(v["pathSeparator"], "\\");
+        if cfg!(windows) {
+            assert_eq!(v["platform"], "windows", "platform 必须是 windows（不是 win32）");
+            assert_eq!(v["pathSeparator"], "\\");
+            assert!(
+                v["drives"].as_array().unwrap().len() >= 1,
+                "至少应有 C:"
+            );
+        } else {
+            assert_eq!(v["platform"], "macos", "platform 必须是 macos（iOS 据此选文案）");
+            assert_eq!(v["pathSeparator"], "/");
+            let drives = v["drives"].as_array().expect("drives 必须是数组");
+            assert!(drives.iter().any(|d| d == "/"), "macOS 必须提供 / 作根");
+        }
         assert!(v["homeDir"].is_string() && !v["homeDir"].as_str().unwrap().is_empty());
-        assert!(v["drives"].is_array(), "drives 必须是数组");
-        assert!(v["drives"].as_array().unwrap().len() >= 1, "至少应有 C:");
     }
 
     // TC-HT-30  /api/folders 缺省回退 home
@@ -2583,7 +2703,13 @@ mod tests {
         let (code, raw) = request(srv.port, "GET", "/api/folders?path=%5C%5Cserver%5Cshare", None);
         assert_eq!(code, 400);
         let v = json(&raw);
-        assert_eq!(v["error"], "unc-not-allowed");
+        // Windows 报更精确的 unc-not-allowed；macOS 与 Swift FolderBrowser 一致报 path-invalid
+        let expected = if cfg!(windows) {
+            "unc-not-allowed"
+        } else {
+            "path-invalid"
+        };
+        assert_eq!(v["error"], expected);
     }
 
     // TC-HT-35  opencode 明确拒绝 workdir（stub 不 spawn，设了也不生效，不能沉默接受）
@@ -2723,15 +2849,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("brewping-cwd-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/c", "cd"]).current_dir(&dir);
+        let mut cmd;
+        #[cfg(windows)]
+        {
+            cmd = std::process::Command::new("cmd");
+            cmd.args(["/c", "cd"]);
+        }
+        // macOS：`pwd` 直接打印子进程 cwd（与 `cmd /c cd` 同义）
+        #[cfg(not(windows))]
+        {
+            cmd = std::process::Command::new("/bin/pwd");
+        }
+        cmd.current_dir(&dir);
         crate::services::proc::hide_console(&mut cmd);
-        let out = cmd.output().expect("cmd 应能启动");
+        let out = cmd.output().expect("cd/pwd 应能启动");
 
         let stdout = String::from_utf8_lossy(&out.stdout);
+        // macOS：`/var` 是指向 `/private/var` 的符号链接，`pwd` 报物理路径而
+        // `temp_dir()` 报逻辑路径 —— 两侧都 realpath 之后再比（与 Windows 上
+        // 8.3 短名 / 长名同一类问题）。
+        let normalize = |p: &str| -> String {
+            std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|_| p.trim().to_ascii_lowercase())
+        };
         assert_eq!(
-            stdout.trim().to_ascii_lowercase(),
-            dir.to_string_lossy().trim().to_ascii_lowercase(),
+            normalize(stdout.trim()),
+            normalize(&dir.to_string_lossy()),
             "子进程 cwd 未切到指定目录"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2802,8 +2946,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("brewping-wd-here-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bat = std::env::temp_dir().join(format!("brewping-wd-printcwd-{}.cmd", uuid::Uuid::new_v4()));
-        std::fs::write(&bat, b"@echo %CD%\r\n").unwrap();
+        // `pwd` / `%CD%` 都输出子进程的当前目录（cwd 是否真的切过去）
+        let bat = write_stub("wd-printcwd", "pwd\n", "@echo %CD%\r\n");
 
         srv.state.agents.write().await[1] = crate::services::agent_discovery::AgentEntry {
             id: "claude-code".to_string(),
@@ -2864,10 +3008,9 @@ mod tests {
 
     // ─── 多对话 HTTP 契约（方案 §10，TC-CA-01..08 / TC-CL-01） ──────────────
 
-    /// 把 opencode 指向回声 bat（真实 spawn 路径测试的公共辅助）。
+    /// 把 opencode 指向回声桩（真实 spawn 路径测试的公共辅助）。
     async fn install_echo_opencode(srv: &TestServer) -> std::path::PathBuf {
-        let bat = std::env::temp_dir().join(format!("brewping-echo-{}.cmd", uuid::Uuid::new_v4()));
-        std::fs::write(&bat, b"@echo ECHOED-RESPONSE\r\n").unwrap();
+        let bat = write_stub("echo", "echo ECHOED-RESPONSE\n", "@echo ECHOED-RESPONSE\r\n");
         srv.state.agents.write().await[0] = crate::services::agent_discovery::AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),
@@ -3054,13 +3197,11 @@ mod tests {
 
     /// 分三批、每批间隔约 1s 输出的回声脚本（模拟 CLI 慢慢吐字）。
     async fn install_slow_echo_opencode(srv: &TestServer) -> std::path::PathBuf {
-        let bat =
-            std::env::temp_dir().join(format!("brewping-slow-{}.cmd", uuid::Uuid::new_v4()));
-        std::fs::write(
-            &bat,
-            b"@echo off\r\necho PART-ONE\r\nping -n 2 127.0.0.1 >nul\r\necho PART-TWO\r\nping -n 2 127.0.0.1 >nul\r\necho PART-THREE\r\n",
-        )
-        .unwrap();
+        let bat = write_stub(
+            "slow",
+            "echo PART-ONE\nsleep 1\necho PART-TWO\nsleep 1\necho PART-THREE\n",
+            "@echo off\r\necho PART-ONE\r\nping -n 2 127.0.0.1 >nul\r\necho PART-TWO\r\nping -n 2 127.0.0.1 >nul\r\necho PART-THREE\r\n",
+        );
         srv.state.agents.write().await[0] = AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),
@@ -3191,9 +3332,11 @@ mod tests {
     async fn failing_command_streams_and_settles() {
         let log: EventLog = Arc::new(std::sync::Mutex::new(Vec::new()));
         let srv = spawn_server_with_events(log.clone()).await;
-        let bat =
-            std::env::temp_dir().join(format!("brewping-fail-{}.cmd", uuid::Uuid::new_v4()));
-        std::fs::write(&bat, b"@echo off\r\necho boom 1>&2\r\nexit /b 3\r\n").unwrap();
+        let bat = write_stub(
+            "fail",
+            "echo boom 1>&2\nexit 3\n",
+            "@echo off\r\necho boom 1>&2\r\nexit /b 3\r\n",
+        );
         srv.state.agents.write().await[0] = AgentEntry {
             id: "opencode".to_string(),
             name: "OpenCode".to_string(),

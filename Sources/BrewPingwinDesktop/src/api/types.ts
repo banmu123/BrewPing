@@ -240,6 +240,12 @@ export interface EnvironmentStatus {
   nvm: EnvNvmStatus;
   python: EnvToolStatus;
   agents: AgentCliStatus[];
+  /// `"windows" | "macos" | "linux"`：决定「一键安装」区块的文案与可用性。
+  platform: string;
+  /// 本平台是否实现了官方安装通道。
+  /// macOS P0 只做检测（Homebrew / nvm / npm 全局目录都能识别），
+  /// 一键安装仍走 Windows 专有通道 → 为 false 时必须禁用按钮并说明原因。
+  installSupported: boolean;
 }
 
 /// 可安装的 Node 版本（version 可直接作为 nvm install 参数；

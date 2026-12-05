@@ -1,5 +1,6 @@
 use crate::services::proc::hide_console;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Agent definition from the static catalog.
@@ -108,13 +109,17 @@ fn discover_one(def: &AgentDefinition) -> AgentEntry {
 /// Locate a command on the system PATH.
 ///
 /// On Windows, also checks npm global bin directory for .cmd files.
+/// On macOS, searches a **conventional** PATH first (Homebrew / nvm default /
+/// `~/.local/bin` …) —— GUI 进程从 Finder 启动时只有 `/usr/bin:/bin:…`，
+/// 终端里能用的 CLI 在 App 里会全部"未安装"。
 ///
 /// `pub(crate)`：设置页的环境检测 / 安装引导（`env_setup`）复用同一套定位规则，
 /// 保证「检测到」与「执行时用同一个可执行文件」永远一致。
 pub(crate) fn locate_command(command: &str) -> Option<String> {
-    // Phase 1: Use `which` crate (handles PATH search + Windows .cmd/.exe extensions)
-    if let Ok(path) = which::which(command) {
-        return Some(path.to_string_lossy().to_string());
+    // Phase 1: PATH search. macOS 走「注入后的 PATH」，与 Swift
+    // `SystemCommand.locate(command:)`（which + conventionalSearchPaths）同义。
+    if let Some(path) = which_with_augmented_path(command) {
+        return Some(path);
     }
 
     // Phase 2: Check npm global prefix (for tools installed via npm -g)
@@ -134,6 +139,34 @@ pub(crate) fn locate_command(command: &str) -> Option<String> {
     }
 
     None
+}
+
+/// 用「注入后的 PATH」做 which 搜索。
+///
+/// macOS：`conventionalSearchPaths` 在前、进程 PATH 在后 —— 与 Swift 完全一致
+/// （交互 shell 里 `.zshrc` 的 `nvm use default` 会把 default 版本插到 PATH 最前，
+/// 所以 nvm default 的 bin 必须排在 Homebrew 之前）。
+fn which_with_augmented_path(command: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        which::which(command)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let additions = extra_path_dirs();
+        let current = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        let merged = if additions.is_empty() {
+            current
+        } else {
+            format!("{}:{}", additions.join(":"), current)
+        };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        which::which_in(command, Some(merged), cwd)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    }
 }
 
 /// Find a command in npm's global bin directory.
@@ -258,30 +291,44 @@ fn extract_version(raw: &str) -> String {
 
 // ─── NVM / PATH 辅助（设置页「环境与 CLI」区块共用）────────────────────────────
 
-/// nvm-windows 的安装目录（NVM_HOME）：进程 env → 注册表（HKCU/HKLM）→ `nvm root` 输出。
+/// nvm 的安装根目录。
 ///
-/// 刚在本会话里装完 NVM 时，进程 env 与 PATH 都不会刷新，必须落回注册表探测；
+/// - Windows：`NVM_HOME` env → 注册表（HKCU/HKLM）→ `nvm root` 输出；
+/// - macOS/Linux：`NVM_DIR` env → `~/.nvm`（官方 install.sh 的默认位置）。
+///
+/// 刚在本会话里装完 NVM 时，进程 env 与 PATH 都不会刷新，必须落回磁盘探测；
 /// `nvm root` 是最后兜底（要 spawn 一个进程，代价最高）。
 pub(crate) fn nvm_home() -> Option<String> {
-    if let Ok(home) = std::env::var("NVM_HOME") {
+    let env_var = if cfg!(windows) { "NVM_HOME" } else { "NVM_DIR" };
+    if let Ok(home) = std::env::var(env_var) {
         if !home.trim().is_empty() {
             return Some(home.trim().to_string());
         }
     }
-    #[cfg(windows)]
-    {
-        for (root, sub) in [
-            (winreg::enums::HKEY_CURRENT_USER, "Environment"),
-            (
-                winreg::enums::HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
-        ] {
-            if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
-                if let Ok::<String, _>(home) = key.get_value("NVM_HOME") {
-                    if !home.trim().is_empty() {
-                        return Some(home.trim().to_string());
-                    }
+    platform_nvm_home()
+}
+
+/// 平台兜底探测（不读 env）。
+#[cfg(not(windows))]
+fn platform_nvm_home() -> Option<String> {
+    // 官方 install.sh 把 nvm 装在 ~/.nvm，即使没 source 过也一定在磁盘上
+    let dir = dirs::home_dir()?.join(".nvm");
+    dir.is_dir().then(|| dir.to_string_lossy().to_string())
+}
+
+#[cfg(windows)]
+fn platform_nvm_home() -> Option<String> {
+    for (root, sub) in [
+        (winreg::enums::HKEY_CURRENT_USER, "Environment"),
+        (
+            winreg::enums::HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
+            if let Ok::<String, _>(home) = key.get_value("NVM_HOME") {
+                if !home.trim().is_empty() {
+                    return Some(home.trim().to_string());
                 }
             }
         }
@@ -289,31 +336,36 @@ pub(crate) fn nvm_home() -> Option<String> {
     parse_nvm_root_output(&run_capture("nvm", &["root"]))
 }
 
-/// nvm-windows 的活动版本符号链接目录（NVM_SYMLINK，默认 `C:\Program Files\nodejs`）。
+/// nvm 的活动版本目录。**仅 nvm-windows 有这个概念**
+/// （`NVM_SYMLINK`，默认 `C:\Program Files\nodejs`）；
+/// macOS 的 nvm 是 shell 函数 + PATH 前缀，没有 symlink。
+#[cfg(windows)]
 pub(crate) fn nvm_symlink() -> Option<String> {
     if let Ok(dir) = std::env::var("NVM_SYMLINK") {
         if !dir.trim().is_empty() {
             return Some(dir.trim().to_string());
         }
     }
-    #[cfg(windows)]
-    {
-        for (root, sub) in [
-            (winreg::enums::HKEY_CURRENT_USER, "Environment"),
-            (
-                winreg::enums::HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
-        ] {
-            if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
-                if let Ok::<String, _>(dir) = key.get_value("NVM_SYMLINK") {
-                    if !dir.trim().is_empty() {
-                        return Some(dir.trim().to_string());
-                    }
+    for (root, sub) in [
+        (winreg::enums::HKEY_CURRENT_USER, "Environment"),
+        (
+            winreg::enums::HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        if let Ok(key) = winreg::RegKey::predef(root).open_subkey(sub) {
+            if let Ok::<String, _>(dir) = key.get_value("NVM_SYMLINK") {
+                if !dir.trim().is_empty() {
+                    return Some(dir.trim().to_string());
                 }
             }
         }
     }
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn nvm_symlink() -> Option<String> {
     None
 }
 
@@ -330,18 +382,28 @@ fn parse_nvm_root_output(output: &str) -> Option<String> {
     None
 }
 
-/// nvm 管理的各 node 版本目录（`<NVM_HOME>\v*`），名称降序（新版本在前）。
+/// nvm 管理的各 node 版本目录，名称降序（新版本在前）。
+///
+/// - Windows：`%NVM_HOME%\v*`（每个版本目录里直接是 `node.exe`）；
+/// - macOS：`~/.nvm/versions/node/v*`（每个版本目录下还有 `bin/`）。
 pub(crate) fn nvm_version_dirs() -> Vec<String> {
     let Some(home) = nvm_home() else {
         return Vec::new();
     };
-    let mut dirs: Vec<(String, String)> = std::fs::read_dir(&home)
+    #[cfg(not(windows))]
+    let root = std::path::Path::new(&home)
+        .join("versions")
+        .join("node");
+    #[cfg(windows)]
+    let root = PathBuf::from(&home);
+
+    let mut dirs: Vec<(String, String)> = std::fs::read_dir(&root)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            // nvm-windows 的版本目录固定 v 前缀（v22.14.0）
+            // 两端都用 v 前缀（v22.14.0）；`node` / `latest` 之类别名目录跳过
             if name.starts_with('v') && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 Some((name, entry.path().to_string_lossy().to_string()))
             } else {
@@ -353,7 +415,10 @@ pub(crate) fn nvm_version_dirs() -> Vec<String> {
     dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// nvm 目录下查找某个命令（`.cmd` / `.exe` / 裸名）。
+/// nvm 目录下查找某个命令。
+///
+/// - Windows：`<版本目录>\<command>.cmd|.exe|<command>`；
+/// - macOS：`<版本目录>/bin/<command>`（nvm 的可执行文件在 `bin/` 下）。
 fn find_in_nvm_dirs(command: &str) -> Option<String> {
     let mut dirs = Vec::new();
     if let Some(symlink) = nvm_symlink() {
@@ -364,11 +429,16 @@ fn find_in_nvm_dirs(command: &str) -> Option<String> {
         dirs.push(home);
     }
     for dir in dirs {
-        for candidate in [
+        #[cfg(windows)]
+        let candidates = [
             format!(r"{dir}\{command}.cmd"),
             format!(r"{dir}\{command}.exe"),
             format!(r"{dir}\{command}"),
-        ] {
+        ];
+        #[cfg(not(windows))]
+        let candidates = [format!("{dir}/bin/{command}")];
+
+        for candidate in candidates {
             if std::path::Path::new(&candidate).exists() {
                 return Some(candidate);
             }
@@ -379,30 +449,191 @@ fn find_in_nvm_dirs(command: &str) -> Option<String> {
 
 /// spawn 子进程时应注入的额外 PATH 目录（排重、过滤空串）。
 ///
-/// 覆盖四类来源：`~/.local/bin`（Claude Code 原生安装）、scoop shims、
-/// npm 全局目录（`%APPDATA%\npm`）、nvm（符号链接 + 各版本目录）。
-/// 本进程 PATH 过期（刚装完 NVM/CLI 未重启）时，靠它保证「装完就能用」。
+/// 本进程 PATH 过期（刚装完 NVM/CLI、或 GUI 从 Dock 启动）时，靠它保证
+/// 「终端里能用 ⇒ App 里也能用」。
 pub(crate) fn extra_path_dirs() -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(format!(r"{}\.local\bin", home.display()));
-        dirs.push(format!(r"{}\scoop\shims", home.display()));
+
+    #[cfg(not(windows))]
+    {
+        // ★ macOS：与 Swift `SystemCommand.conventionalSearchPaths()` 同一套顺序。
+        // 注意这里**不跑** `npm config get prefix`：该函数会在每次 locate 时被调用，
+        // spawn 一个 node 进程（数百毫秒）会把启动探测拖成秒级；
+        // npm 全局目录由 locate_command 的 Phase 2 单独处理。
+        dirs.extend(conventional_search_paths());
     }
-    if let Ok(app_data) = std::env::var("APPDATA") {
-        dirs.push(format!(r"{app_data}\npm"));
-    }
-    if let Some(symlink) = nvm_symlink() {
-        dirs.push(symlink);
-    }
-    dirs.extend(nvm_version_dirs());
-    if let Some(home) = nvm_home() {
-        dirs.push(home);
+
+    #[cfg(windows)]
+    {
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(format!(r"{}\.local\bin", home.display()));
+            dirs.push(format!(r"{}\scoop\shims", home.display()));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            dirs.push(format!(r"{app_data}\npm"));
+        }
+        if let Some(symlink) = nvm_symlink() {
+            dirs.push(symlink);
+        }
+        dirs.extend(nvm_version_dirs());
+        if let Some(home) = nvm_home() {
+            dirs.push(home);
+        }
     }
 
     let mut seen = std::collections::HashSet::new();
     dirs.into_iter()
         .filter(|d| !d.trim().is_empty() && seen.insert(d.clone()))
         .collect()
+}
+
+// ─── macOS 常规搜索路径 ──────────────────────────────────────────────────────
+
+/// 与 Swift `SystemCommand.conventionalSearchPaths()` **逐条对齐**的目录顺序。
+///
+/// 顺序敏感的原因：GUI 进程的 PATH 必须与用户的终端一致。交互 shell 里
+/// `.zshrc` 的 `nvm use default` 会把 default 版本的 bin 插到 PATH 最前，
+/// 所以 nvm default 的 bin 要排第一，其次 Homebrew，再是其余 nvm 版本。
+///
+/// 实测反例（Swift 注释里的真实事故）：Homebrew Cask 装的 claude-code 2.1.71
+/// 曾压过 nvm 里的 2.1.261（终端实际使用后者）。
+#[cfg(not(windows))]
+pub(crate) fn conventional_search_paths() -> Vec<String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let nvm_dir = nvm_home()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    let versions_dir = nvm_dir.join("versions").join("node");
+
+    let default_alias = std::fs::read_to_string(nvm_dir.join("alias").join("default"))
+        .ok()
+        .and_then(|raw| sanitized_default_alias(&raw));
+
+    let names = dir_names(&versions_dir);
+    let ordered = ordered_nvm_version_dirs(&names, default_alias.as_deref());
+
+    let mut default_bin: Option<String> = None;
+    let mut other_bins: Vec<String> = Vec::new();
+    for name in ordered {
+        let bin = versions_dir.join(&name).join("bin");
+        if !bin.is_dir() {
+            continue;
+        }
+        let bin = bin.to_string_lossy().to_string();
+        match &default_bin {
+            None if default_alias
+                .as_deref()
+                .is_some_and(|alias| name.trim_start_matches('v') == alias) =>
+            {
+                default_bin = Some(bin)
+            }
+            _ => other_bins.push(bin),
+        }
+    }
+
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(bin) = default_bin {
+        paths.push(bin); // 终端语义：nvm default 的工具优先
+    }
+    for p in [
+        "/opt/homebrew/bin", // Apple Silicon Homebrew
+        "/usr/local/bin",    // Intel Homebrew / 手工安装
+    ] {
+        paths.push(p.to_string());
+    }
+    paths.push(home.join(".local").join("bin").to_string_lossy().to_string());
+    // 其它 Node / CLI 生态的官方安装位置：
+    // - `~/.opencode/bin`：opencode 自己的安装脚本装在这里（不是 npm 全局）
+    // - `~/.bun/bin`：bun 的全局 bin
+    // - volta / fnm（用户可能用它装过 CLI）
+    for p in [
+        home.join(".opencode").join("bin"),
+        home.join(".bun").join("bin"),
+        home.join(".volta").join("bin"),
+        home.join(".fnm").join("aliases").join("default").join("bin"),
+        home.join("Library")
+            .join("Application Support")
+            .join("fnm")
+            .join("aliases")
+            .join("default")
+            .join("bin"),
+    ] {
+        paths.push(p.to_string_lossy().to_string());
+    }
+    paths.extend(other_bins);
+
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|p| !p.trim().is_empty() && seen.insert(p.clone()))
+        .collect()
+}
+
+/// 目录下的条目名（不存在时返回空）。
+#[cfg(not(windows))]
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+/// 纯函数：nvm 版本目录名 → semver 三元组（`v22.14.0` / `22.14.0` 都认）。
+pub(crate) fn node_version_components(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    ))
+}
+
+/// 纯函数：`~/.nvm/alias/default` 的内容 → 纯数字版本（`22.12.0`）。
+///
+/// 复合别名（`lts/hydrogen`、`iojs`）返回 None —— 它们只能由 shell 内的
+/// `nvm use` 解析，静态 PATH 排序处理不了。
+pub(crate) fn sanitized_default_alias(raw: &str) -> Option<String> {
+    let mut alias = raw.trim();
+    if alias.is_empty() {
+        return None;
+    }
+    alias = alias.strip_prefix('v').unwrap_or(alias);
+    node_version_components(alias).map(|_| alias.to_string())
+}
+
+/// 纯函数：nvm 版本目录名 → PATH 追加顺序。
+/// default 别名版本排最前，其余 semver 降序；无法解析的目录名垫底。
+pub(crate) fn ordered_nvm_version_dirs(
+    contents: &[String],
+    default_version: Option<&str>,
+) -> Vec<String> {
+    let mut parsed: Vec<((u32, u32, u32), String)> = Vec::new();
+    let mut unparsed: Vec<String> = Vec::new();
+    for name in contents {
+        match node_version_components(name) {
+            Some(c) => parsed.push((c, name.clone())),
+            None => unparsed.push(name.clone()),
+        }
+    }
+    parsed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut names: Vec<String> = parsed.into_iter().map(|(_, n)| n).collect();
+    if let Some(default) = default_version {
+        if let Some(idx) = names
+            .iter()
+            .position(|n| n.trim_start_matches('v') == default)
+        {
+            let hit = names.remove(idx);
+            names.insert(0, hit);
+        }
+    }
+    names.extend(unparsed);
+    names
 }
 
 /// 目录里的静态定义（名称 + CLI 命令名），供 `env_setup` 组装安装规格。
@@ -539,5 +770,77 @@ mod tests {
         );
         assert_eq!(parse_nvm_root_output("nvm 1.2.2"), None);
         assert_eq!(parse_nvm_root_output(""), None);
+    }
+
+    // TC-AD-08  semver 解析：v 前缀 / 裸版本 / 非 semver 别名
+    #[test]
+    fn node_version_components_parses_semver_only() {
+        assert_eq!(node_version_components("v22.14.0"), Some((22, 14, 0)));
+        assert_eq!(node_version_components("18.20.3"), Some((18, 20, 3)));
+        assert_eq!(node_version_components("lts"), None);
+        assert_eq!(node_version_components("lts/hydrogen"), None);
+        assert_eq!(node_version_components("22.14"), None);
+        assert_eq!(node_version_components(""), None);
+    }
+
+    // TC-AD-09  nvm default 别名：只接受可静态比较的数字版本
+    #[test]
+    fn default_alias_only_accepts_numeric_versions() {
+        assert_eq!(sanitized_default_alias("v22.12.0\n"), Some("22.12.0".into()));
+        assert_eq!(sanitized_default_alias("22.12.0"), Some("22.12.0".into()));
+        assert_eq!(sanitized_default_alias("lts/hydrogen"), None);
+        assert_eq!(sanitized_default_alias("  "), None);
+    }
+
+    // TC-AD-10  ★ PATH 顺序：default 版本排最前，其余 semver 降序，别名目录垫底
+    #[test]
+    fn ordered_nvm_dirs_puts_default_first() {
+        let contents = vec![
+            "v18.20.3".to_string(),
+            "v22.14.0".to_string(),
+            "v20.11.1".to_string(),
+            "latest".to_string(),
+        ];
+        assert_eq!(
+            ordered_nvm_version_dirs(&contents, Some("20.11.1")),
+            vec!["v20.11.1", "v22.14.0", "v18.20.3", "latest"],
+            "default 必须第一（终端语义），其余降序，不可解析的垫底"
+        );
+        // 无 default 别名：纯降序
+        assert_eq!(
+            ordered_nvm_version_dirs(&contents, None),
+            vec!["v22.14.0", "v20.11.1", "v18.20.3", "latest"]
+        );
+        // default 指向不存在的版本：不 panic，仍按降序
+        assert_eq!(
+            ordered_nvm_version_dirs(&contents, Some("99.0.0")),
+            vec!["v22.14.0", "v20.11.1", "v18.20.3", "latest"]
+        );
+    }
+
+    // TC-AD-11  ★ macOS 常规路径必须包含 Homebrew 与 ~/.local/bin
+    //   （Finder 启动的 GUI 进程 PATH 里没有这两处，漏了就"未安装"）
+    #[cfg(not(windows))]
+    #[test]
+    fn conventional_paths_cover_macos_install_locations() {
+        let paths = conventional_search_paths();
+        assert!(paths.iter().any(|p| p == "/opt/homebrew/bin"), "缺 Apple Silicon Homebrew");
+        assert!(paths.iter().any(|p| p == "/usr/local/bin"), "缺 Intel Homebrew");
+        let home = dirs::home_dir().unwrap();
+        assert!(
+            paths.contains(&home.join(".local").join("bin").to_string_lossy().to_string()),
+            "缺 ~/.local/bin（Claude Code 原生安装位置）"
+        );
+        assert!(paths.iter().any(|p| p.ends_with("aliases/default/bin")), "缺 fnm 默认别名 bin");
+        // 去重：同一目录不应出现两次（PATH 里重复项会让 which 结果不确定）
+        let mut dedup = paths.clone();
+        dedup.dedup();
+        assert_eq!(dedup.len(), paths.len(), "常规路径不应重复：{paths:?}");
+    }
+
+    // TC-AD-12  extra_path_dirs 在 macOS 上也必须非空（否则子进程找不到 CLI）
+    #[test]
+    fn extra_path_dirs_is_non_empty() {
+        assert!(!extra_path_dirs().is_empty(), "extra PATH 不能为空");
     }
 }

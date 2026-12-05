@@ -187,6 +187,8 @@ export function EnvironmentCard() {
   const verChips = (versions ?? []).slice(0, 6);
   const customActive = verSel === "custom";
   const nvmMissing = env != null && !env.nvm.installed;
+  // 本平台是否支持一键安装（macOS P0 = 否：只做检测，安装走 Homebrew/官方脚本）
+  const installSupported = env?.installSupported !== false;
   const cliTaskRunning = (id: string) => taskStates.get(`cli:${id}`)?.running === true;
   const cliUpdRunning = (id: string) => taskStates.get(`cli-upd:${id}`)?.running === true;
 
@@ -270,13 +272,14 @@ export function EnvironmentCard() {
         <div className="mt-3 border-t border-border pt-2.5">
           <div className="text-[11px] font-medium text-foreground/85">{t("env.nvmSection")}</div>
           <div className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">
-            {t("env.nvmHint")}
+            {installSupported ? t("env.nvmHint") : t("env.noAutoInstall")}
           </div>
           <Button
             variant="outline"
             size="sm"
             className="mt-1.5 h-7 gap-1 px-2.5 text-xs"
-            disabled={busy}
+            disabled={busy || !installSupported}
+            title={installSupported ? undefined : t("env.noAutoInstall")}
             onClick={handleInstallNvm}
           >
             {taskStates.get("nvm")?.running ? (
@@ -344,8 +347,16 @@ export function EnvironmentCard() {
           variant="default"
           size="sm"
           className="mt-1.5 h-7 gap-1 px-2.5 text-xs"
-          disabled={busy || nvmMissing || (customActive && !customVer.trim())}
-          title={nvmMissing ? t("env.nvmSection") : undefined}
+          disabled={
+            busy || !installSupported || nvmMissing || (customActive && !customVer.trim())
+          }
+          title={
+            !installSupported
+              ? t("env.noAutoInstall")
+              : nvmMissing
+                ? t("env.nvmSection")
+                : undefined
+          }
           onClick={handleInstallNode}
         >
           {taskStates.get("node")?.running ? (
@@ -404,13 +415,15 @@ export function EnvironmentCard() {
               {!agent.installed &&
                 agent.methods.map((m) => {
                   const blockedText =
-                    m.blocked === "node"
-                      ? t("env.blockNode")
-                      : m.blocked === "node-version"
-                        ? t("env.blockNodeVersion", { n: m.minNodeMajor })
-                        : m.blocked === "python"
-                          ? t("env.blockPython")
-                          : null;
+                    m.blocked === "unsupported-platform"
+                      ? t("env.blockUnsupported")
+                      : m.blocked === "node"
+                        ? t("env.blockNode")
+                        : m.blocked === "node-version"
+                          ? t("env.blockNodeVersion", { n: m.minNodeMajor })
+                          : m.blocked === "python"
+                            ? t("env.blockPython")
+                            : null;
                   const methodLabel =
                     m.id === "native"
                       ? t("env.cliMethodNative")

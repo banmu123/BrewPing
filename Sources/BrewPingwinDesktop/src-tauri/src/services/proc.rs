@@ -57,10 +57,12 @@ pub fn hide_console(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-#[cfg(test)]
+// 这里的断言全部依赖 Win32 语义（`CREATE_NO_WINDOW` 与 `cmd /C`），
+// 在 macOS 上无法构造等价场景 —— 整块只在 Windows 上编译，避免「空测试模块」
+// 引出 unused import 警告，也避免让人误以为 macOS 上覆盖了这条链路。
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
-
     /// ★ 守住常量本身：Win32 文档值是 `0x0800_0000`。
     ///
     /// 这个常量是**唯一**在起作用的开关 —— 写错一个 `0`（例如 `0x0080_0000`）不会

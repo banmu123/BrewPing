@@ -105,6 +105,14 @@ pub struct EnvironmentStatus {
     /// 需要 Python 的安装方式依赖此字段；Windows 商店的 python 占位符按未安装处理。
     pub python: ToolStatus,
     pub agents: Vec<AgentCliStatus>,
+    /// `"windows" | "macos" | "linux"`：UI 据此决定「一键安装」区块的文案。
+    pub platform: String,
+    /// 本平台是否实现了官方安装通道。
+    ///
+    /// P0 的 macOS 只做**检测**，安装通道（winget / nvm-setup.exe / PowerShell）
+    /// 是 Windows 专有的 —— 必须显式告诉前端「未支持」，绝不能让按钮点下去
+    /// 去执行一条 Windows 命令（或者更糟：假装装成功）。
+    pub install_supported: bool,
 }
 
 /// 可安装的 Node 版本（版本号可直接作为 `nvm install` 的参数；
@@ -141,11 +149,24 @@ pub fn check_environment() -> EnvironmentStatus {
             status.path = Some(path.clone());
             status.version = agent_discovery::get_version(&path, &["version"]);
         } else if let Some(root) = &status.root {
-            // PATH 还没刷新（刚装完 NVM）：注册表里有 NVM_HOME 就算已安装
-            let exe = Path::new(root).join("nvm.exe");
-            if exe.exists() {
-                status.installed = true;
-                status.path = Some(exe.to_string_lossy().to_string());
+            // 原生 nvm 是 **shell 函数**，不在 PATH 上 → locate_command 找不到它。
+            // 磁盘上有 nvm.sh 就算已安装（用户终端里 `nvm` 可用）。
+            #[cfg(not(windows))]
+            {
+                let sh = Path::new(root).join("nvm.sh");
+                if sh.exists() {
+                    status.installed = true;
+                    status.path = Some(sh.to_string_lossy().to_string());
+                }
+            }
+            // PATH 还没刷新（刚装完 NVM）：安装目录里有 nvm.exe 就算已安装
+            #[cfg(windows)]
+            {
+                let exe = Path::new(root).join("nvm.exe");
+                if exe.exists() {
+                    status.installed = true;
+                    status.path = Some(exe.to_string_lossy().to_string());
+                }
             }
         }
         status
@@ -169,6 +190,14 @@ pub fn check_environment() -> EnvironmentStatus {
         nvm,
         python,
         agents,
+        platform: if cfg!(target_os = "macos") {
+            "macos".to_string()
+        } else if cfg!(windows) {
+            "windows".to_string()
+        } else {
+            "linux".to_string()
+        },
+        install_supported: cfg!(windows),
     }
 }
 
@@ -281,6 +310,25 @@ fn install_methods_for(
         )],
         _ => Vec::new(),
     };
+    // macOS P0：安装通道尚未实现 → 一律标记未支持（UI 按钮禁用 + 明示原因）。
+    // 这里不能沿用 Windows 的 `blocked` 逻辑（node 未装等），否则会引导用户
+    // 去点一个「先装 Node」的按钮，而 Node 那一步在 macOS 上也点不动。
+    if !cfg!(windows) {
+        return raw
+            .into_iter()
+            .map(|(id, needs_node, min_node_major, needs_python, display, recommended)| {
+                InstallMethodInfo {
+                    id: id.to_string(),
+                    needs_node,
+                    min_node_major,
+                    needs_python,
+                    blocked: Some("unsupported-platform".to_string()),
+                    display: display.to_string(),
+                    recommended,
+                }
+            })
+            .collect();
+    }
     raw.into_iter()
         .map(|(id, needs_node, min_node_major, needs_python, display, recommended)| {
             let blocked = blocked_reason(
@@ -301,6 +349,22 @@ fn install_methods_for(
             }
         })
         .collect()
+}
+
+/// 本平台是否实现了官方安装通道（P0：只有 Windows）。
+///
+/// 所有安装入口都先过这一关：宁可明确回一句「未支持」，也不能在 macOS 上
+/// 执行 `cmd` / `powershell` / `nvm-setup.exe` 这类 Windows 专有命令。
+fn ensure_install_supported() -> Result<(), String> {
+    if cfg!(windows) {
+        Ok(())
+    } else if cfg!(target_os = "macos") {
+        Err("macOS 暂不支持一键安装：请用 Homebrew / 官方脚本手动安装 Node 与各 Agent CLI，\
+             然后点「重新检测」。BrewPing 会直接从 Homebrew / nvm / npm 全局目录识别它们。"
+            .to_string())
+    } else {
+        Err("当前平台暂不支持一键安装".to_string())
+    }
 }
 
 /// 安装前置校验（纯函数，检测与执行两端共用同一套规则）。
@@ -404,6 +468,8 @@ fn install_nvm_inner(sink: Option<&EventSink>, task: &str) -> Result<serde_json:
     if let Some(root) = locate_nvm() {
         return Ok(serde_json::json!({ "alreadyInstalled": true, "root": root }));
     }
+    // macOS：nvm 的官方安装是 `curl … | bash` 脚本，P0 不做（见模块注释）
+    ensure_install_supported()?;
 
     // 1) winget（Win10+ 一般都有；可能弹 UAC）
     let winget = agent_discovery::locate_command("winget");
@@ -484,6 +550,7 @@ pub fn install_node(version: &str, sink: Option<&EventSink>) -> Result<String, S
 }
 
 fn install_node_inner(version: &str, sink: Option<&EventSink>, task: &str) -> Result<String, String> {
+    ensure_install_supported()?;
     let nvm_exe = locate_nvm()
         .ok_or_else(|| "NVM 未安装：请先安装 NVM，再通过它安装 Node".to_string())?;
     let version = validate_version_input(version)?;
@@ -570,6 +637,7 @@ fn install_agent_cli_inner(
     sink: Option<&EventSink>,
     task: &str,
 ) -> Result<AgentCliStatus, String> {
+    ensure_install_supported()?;
     let (name, command) = agent_discovery::catalog_definition(agent_id)
         .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
 
@@ -666,6 +734,7 @@ fn update_agent_cli_inner(
     sink: Option<&EventSink>,
     task: &str,
 ) -> Result<AgentCliStatus, String> {
+    ensure_install_supported()?;
     let (name, command) = agent_discovery::catalog_definition(agent_id)
         .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
     let current = agent_discovery::locate_command(command)
@@ -886,6 +955,15 @@ fn nvm_active_version() -> Option<String> {
 /// - `extra_entries`：(source, node.exe 全路径)——独立安装；
 /// - `active_node_path`：探测到的激活 node 可执行文件路径；
 /// - `nvm_active`：NVM_SYMLINK 当前指向的版本号。
+/// 判断「激活的 node 所在目录」是否就是某个 nvm 版本目录。
+///
+/// 两端布局不同，必须都认：
+/// - Windows：`…\v22.12.0\node.exe` → parent 就是版本目录；
+/// - macOS：`…/v22.12.0/bin/node` → parent 是 `bin/`，版本目录在上一层。
+fn is_active_version_dir(active_dir: &Path, entry_dir: &Path) -> bool {
+    dirs_match(active_dir, entry_dir) || dirs_match(active_dir, &entry_dir.join("bin"))
+}
+
 fn assemble_node_options(
     mut nvm_entries: Vec<(String, String)>,
     extra_entries: Vec<(String, String)>,
@@ -908,7 +986,7 @@ fn assemble_node_options(
         let major = version_dir_components(&name).map(|c| c.0);
         let is_active = active_dir
             .as_ref()
-            .map(|d| dirs_match(d, Path::new(&dir)))
+            .map(|d| is_active_version_dir(d, Path::new(&dir)))
             .unwrap_or(false);
         options.push(NodeInstallOption {
             is_default: nvm_active.as_deref() == Some(version.as_str()),
@@ -957,7 +1035,24 @@ fn assemble_node_options(
 /// - 独立安装：`C:\Program Files\nodejs\node.exe`（若该目录不是 NVM_SYMLINK 本体，
 ///   nvm-windows 默认把符号链接放这里，指向的版本已在 nvm 扫描里覆盖）→ "system"。
 pub fn installed_node_versions(active_node_path: Option<&str>) -> Vec<NodeInstallOption> {
-    let nvm_entries: Vec<(String, String)> = agent_discovery::nvm_home()
+    // 版本目录布局按平台：Windows `%NVM_HOME%\v*` 里直接是 node.exe；
+    // macOS `~/.nvm/versions/node/v*/bin/node`。
+    #[cfg(windows)]
+    let nvm_root = agent_discovery::nvm_home();
+    #[cfg(not(windows))]
+    let nvm_root = agent_discovery::nvm_home().map(|home| {
+        Path::new(&home)
+            .join("versions")
+            .join("node")
+            .to_string_lossy()
+            .to_string()
+    });
+    #[cfg(windows)]
+    let node_rel = "node.exe";
+    #[cfg(not(windows))]
+    let node_rel = "bin/node";
+
+    let nvm_entries: Vec<(String, String)> = nvm_root
         .map(|home| {
             std::fs::read_dir(&home)
                 .into_iter()
@@ -966,7 +1061,7 @@ pub fn installed_node_versions(active_node_path: Option<&str>) -> Vec<NodeInstal
                 .filter_map(|entry| {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if version_dir_components(&name).is_some()
-                        && entry.path().join("node.exe").exists()
+                        && entry.path().join(node_rel).exists()
                     {
                         Some((name, entry.path().to_string_lossy().to_string()))
                     } else {
@@ -979,8 +1074,14 @@ pub fn installed_node_versions(active_node_path: Option<&str>) -> Vec<NodeInstal
 
     let symlink_canonical = agent_discovery::nvm_symlink()
         .and_then(|s| std::fs::canonicalize(s).ok());
-    let extra_entries: Vec<(String, String)> = [r"C:\Program Files\nodejs\node.exe"]
-        .into_iter()
+    // 独立安装（Homebrew / 官方 pkg）——与 nvm 版本目录并列展示。
+    #[cfg(windows)]
+    let extra_candidates: &[&str] = &[r"C:\Program Files\nodejs\node.exe"];
+    #[cfg(not(windows))]
+    let extra_candidates: &[&str] = &["/opt/homebrew/bin/node", "/usr/local/bin/node"];
+
+    let extra_entries: Vec<(String, String)> = extra_candidates
+        .iter()
         .filter(|p| Path::new(p).exists())
         .filter(|p| {
             match (
@@ -1016,6 +1117,7 @@ pub fn switch_node(version: &str, sink: Option<&EventSink>) -> Result<(), String
 }
 
 fn switch_node_inner(version: &str, sink: Option<&EventSink>, task: &str) -> Result<(), String> {
+    ensure_install_supported()?;
     let nvm_exe =
         locate_nvm().ok_or_else(|| "NVM 未安装：无法切换 Node 版本".to_string())?;
     let version = validate_version_input(version)?;
@@ -1333,7 +1435,16 @@ mod tests {
         }
         let method = &v["methods"][0];
         assert_eq!(method["id"], "npm");
-        assert_eq!(method["blocked"], "node", "没 Node 时 npm 方式必须被标记阻塞");
+        // Windows 按前置条件判 blocked；macOS P0 一律「本平台未支持」
+        let expected_blocked = if cfg!(windows) {
+            "node"
+        } else {
+            "unsupported-platform"
+        };
+        assert_eq!(
+            method["blocked"], expected_blocked,
+            "blocked 必须按平台给出（没 Node vs 平台未支持）"
+        );
         assert!(method["display"].as_str().unwrap().contains("opencode-ai"));
         // blocked 用 camelCase 键
         assert!(v["methods"][0].get("minNodeMajor").is_some());
@@ -1368,7 +1479,8 @@ mod tests {
         assert_eq!(version_dir_components(""), None);
     }
 
-    // TC-ES-12  符号链接 canonical 路径 → 版本号
+    // TC-ES-12  符号链接 canonical 路径 → 版本号（Windows 路径形态）
+    #[cfg(windows)]
     #[test]
     fn symlink_target_version_parses() {
         assert_eq!(
@@ -1382,7 +1494,23 @@ mod tests {
         );
     }
 
+    // TC-ES-12b  macOS 形态：`~/.nvm/versions/node/v22.12.0` → 22.12.0
+    #[cfg(not(windows))]
+    #[test]
+    fn symlink_target_version_parses_unix() {
+        assert_eq!(
+            symlink_target_version("/Users/x/.nvm/versions/node/v22.12.0"),
+            Some("22.12.0".to_string())
+        );
+        assert_eq!(
+            symlink_target_version("/opt/homebrew/bin"),
+            None,
+            "目录名不是版本号时不能误判"
+        );
+    }
+
     // TC-ES-13  清单组装：激活版本最前 + 其余 semver 降序 + default/active/compatible 标记
+    #[cfg(windows)]
     #[test]
     fn assemble_node_options_marks_and_sorts() {
         let options = assemble_node_options(
@@ -1403,6 +1531,35 @@ mod tests {
         );
         let active = &options[0];
         assert!(active.is_active && active.is_default);
+        assert!(!active.compatible, "20 < 22 必须标不兼容");
+        assert!(options[1].compatible && !options[1].is_default && !options[1].is_active);
+    }
+
+    // TC-ES-13b  macOS 形态：node 在 `<版本目录>/bin/node`，激活判定必须穿透 `bin/`
+    #[cfg(not(windows))]
+    #[test]
+    fn assemble_node_options_marks_and_sorts_unix() {
+        let options = assemble_node_options(
+            vec![
+                ("v20.15.0".to_string(), "/nvm/v20.15.0".to_string()),
+                ("v22.12.0".to_string(), "/nvm/v22.12.0".to_string()),
+                ("v9.1.0".to_string(), "/nvm/v9.1.0".to_string()),
+            ],
+            vec![],
+            Some("/nvm/v20.15.0/bin/node".to_string()),
+            Some("20.15.0".to_string()),
+        );
+        let versions: Vec<&str> = options.iter().map(|o| o.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            vec!["20.15.0", "22.12.0", "9.1.0"],
+            "激活版本最前，其余 semver 降序（v9 不能按字符串排到 v22 前面）"
+        );
+        let active = &options[0];
+        assert!(
+            active.is_active && active.is_default,
+            "macOS 的 node 在 bin/ 下，激活判定必须穿透一层"
+        );
         assert!(!active.compatible, "20 < 22 必须标不兼容");
         assert!(options[1].compatible && !options[1].is_default && !options[1].is_active);
     }
