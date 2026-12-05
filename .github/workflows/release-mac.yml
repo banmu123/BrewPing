@@ -1,5 +1,12 @@
-name: Release macOS
+name: Release macOS (SwiftUI 旧版)
 
+# ⚠️ 发布边界（2026-12-05 起）：
+#   · 本工作流 = **SwiftUI 旧版 macOS**，tag 规则 `vX.Y.Z`（如 v1.0.0）；
+#   · Tauri 桌面端（macOS + Windows）= `.github/workflows/release-desktop.yml`，
+#     tag 规则 `desktop-vX.Y.Z`（如 desktop-v0.2.0）。
+#   两者监听不同的 tag 前缀，因此**不会**对同一个 tag 抢建 GitHub Release。
+#   历史已发布的 `v*` Release 保持原样，下载链接不变。
+#
 # 打 tag 就自动出包：git tag v1.0.0 && git push origin v1.0.0
 # 也可以手动触发（Actions → Run workflow），用于不建 tag 的临时构建。
 on:

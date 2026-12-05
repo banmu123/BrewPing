@@ -63,6 +63,11 @@ function cmdFragment() {
     fail("fragment 需要 --target --artifact --sig --tag --out");
   }
   if (!VALID_TARGETS.has(target)) fail(`未知平台标识：${target}`);
+  // tag 决定下载 URL，必须是我们认可的发布形态：桌面端 desktop-vX.Y.Z
+  // （旧 Swift 版的 vX.Y.Z 不会走本脚本，但保留兼容以便手工补 manifest）
+  if (!/^(desktop-)?v\d+\.\d+\.\d+$/.test(tag)) {
+    fail(`非法 tag：${tag}（要求 desktop-vX.Y.Z）`);
+  }
   if (!existsSync(artifact)) fail(`更新包不存在：${artifact}`);
   if (!existsSync(sig)) fail(`签名文件不存在：${sig}（构建时是否设置了 TAURI_SIGNING_PRIVATE_KEY？）`);
 
@@ -107,9 +112,10 @@ function cmdMerge() {
   }
 
   const notes = notesFile && existsSync(notesFile) ? readFileSync(notesFile, "utf8").trim() : "";
+  const normalized = version.replace(/^desktop-/, "").replace(/^v/, "");
   const manifest = {
-    version: version.replace(/^v/, ""),
-    notes: notes || `BrewPing ${version.replace(/^v/, "")}`,
+    version: normalized,
+    notes: notes || `BrewPing ${normalized}`,
     pub_date: pubDate,
     platforms,
   };

@@ -1,29 +1,34 @@
 name: Release desktop (Tauri)
 
-# Tauri 桌面端的正式发布：产出「首次安装包 + updater 更新包 + 签名 + latest.json」。
+# Tauri 桌面端的**唯一**正式发布入口。
 #
-# 设计要点（与 spec 对应）：
-# 1. 两个平台 job 各自产出**片段**（fragment.json），最后一个 job 汇总成一份
-#    latest.json —— 绝不让 macOS / Windows 各自上传完整 manifest 互相覆盖；
-# 2. Release 先建 **draft**，等 manifest 传完再 published。`releases/latest/` 只
-#    解析已发布（且非 prerelease）的 release，所以 draft 阶段 Stable 客户端看不到；
-# 3. 版本一致性在第一步就校验（tag ↔ tauri.conf.json ↔ Cargo.toml ↔ package.json）；
-# 4. 更新签名私钥只从 Secrets 注入，**不落盘到仓库、不写日志、不在 CI 生成**。
+# 设计要点：
+# 1. **tag 命名分离**：桌面端用 `desktop-vX.Y.Z`，旧 SwiftUI macOS 版仍用 `vX.Y.Z`
+#    （release-mac.yml）。两个工作流因此不会对同一个 tag 抢建 Release。
+# 2. **输入安全**：workflow_dispatch 的 tag 只经 `env:` 传入 shell，并在 guard 里
+#    用正则校验、用 `git ls-remote` 确认该 tag 真实存在；校验通过的值才写进
+#    GITHUB_OUTPUT。`run:` 块里**不允许**出现 `${{ … }}`（CI 有静态检查兜底）。
+# 3. **构建的就是那个 tag**：所有 job 都 `ref: needs.guard.outputs.tag` checkout，
+#    并打印实际 SHA + 校验版本号，杜绝「从分支启动却发布历史 tag」。
+# 4. **manifest 汇总**：两平台各出片段，最后一个 job 合并成唯一 latest.json。
+# 5. **draft 优先**：`releases/latest` 只解析已发布 Release，draft 阶段 Stable
+#    客户端看不到；manifest 传完才 undraft。
+# 6. 更新签名私钥只从 Secrets 注入，不进仓库、不进日志、CI 不生成/不轮换。
 #
-# ⚠️ 首次使用前请确认以下 Secrets 已配置（详见 docs/audits/BrewPing-Desktop-自动更新-实施报告.md）：
+# ⚠️ 首次使用前需配置 Secrets（详见 docs/audits/BrewPing-Desktop-自动更新-实施报告.md）：
 #   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-#   MACOS_CERTIFICATE / MACOS_CERT_PASSWORD / MACOS_CERT_NAME / TEAM_ID
+#   MACOS_CERTIFICATE / MACOS_CERT_PASSWORD / MACOS_CERT_NAME
 #   ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY（公证）
-#   WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD（可选：Windows 代码签名）
+#   WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD（可选：Authenticode）
 on:
   push:
     tags:
-      - "v*"
+      - "desktop-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "已存在的 tag（如 v0.2.0）；留空则用当前 ref"
-        required: false
+        description: "已存在的桌面发布 tag（形如 desktop-v0.2.0）"
+        required: true
         default: ""
 
 permissions:
@@ -36,15 +41,17 @@ concurrency:
 env:
   NODE_VERSION: "22"
   DESKTOP_DIR: Sources/BrewPingwinDesktop
+  # 让 `gh release …` 在没有 checkout 的 job（draft / manifest）里也能定位仓库
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   guard:
-    name: Version consistency
+    name: Validate tag + version
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      tag: ${{ steps.tag.outputs.tag }}
-      version: ${{ steps.tag.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,15 +60,41 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Resolve tag
-        id: tag
+      - name: Resolve and validate tag
+        id: resolve
+        # 外部输入只出现在 env 里；脚本内用 "$RAW" 引用，永远不会被当成代码解析。
+        env:
+          RAW_INPUT: ${{ inputs.tag }}
+          RAW_REF: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-          echo "发布 tag: $TAG"
-      - name: Check versions
-        run: node Scripts/check-desktop-version.mjs "${{ steps.tag.outputs.tag }}"
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            RAW="$RAW_INPUT"
+          else
+            RAW="$RAW_REF"
+          fi
+          # 只允许 desktop-vX.Y.Z —— 拒绝空值、换行、空格、shell 元字符、其他前缀
+          if ! printf '%s' "$RAW" | grep -Eq '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::非法 tag：'$RAW'（要求 desktop-vX.Y.Z，例如 desktop-v0.2.0）"
+            exit 1
+          fi
+          TAG="$RAW"
+          VERSION="${TAG#desktop-v}"
+          # tag 必须真实存在于远程（防止在分支上手填一个不存在的版本号）
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::远程不存在 tag $TAG；请先 git tag $TAG && git push origin $TAG"
+            exit 1
+          fi
+          echo "目标 tag: $TAG（版本 $VERSION）"
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check versions against tag
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: node Scripts/check-desktop-version.mjs "$TAG"
+      - name: Check resolved Tauri release config
+        run: node Scripts/check-tauri-release-config.mjs
 
   draft:
     name: Create draft release
@@ -70,12 +103,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
     steps:
       - name: Create draft (idempotent)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.guard.outputs.tag }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG 已存在，复用"
           else
@@ -84,16 +119,35 @@ jobs:
           fi
 
   macos:
-    name: macOS · build + sign + notarize + updater package
+    name: macOS · sign + notarize + updater package
     needs: [guard, draft]
     runs-on: macos-15
     timeout-minutes: 90
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      VERSION: ${{ needs.guard.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
+          # 构建的就是目标 tag，不是「当前分支」
+          ref: ${{ needs.guard.outputs.tag }}
           persist-credentials: false
+      - name: Assert checked-out revision
+        env:
+          EXPECTED_TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          echo "checkout SHA: $SHA"
+          echo "checkout tag: $EXPECTED_TAG"
+          # 必须正好停在该 tag 上（不是 tag 之后的提交）
+          ACTUAL=$(git describe --tags --exact-match 2>/dev/null || echo "NO-TAG")
+          if [ "$ACTUAL" != "$EXPECTED_TAG" ]; then
+            echo "::error::HEAD 不在 $EXPECTED_TAG 上（实际 $ACTUAL）"
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -108,6 +162,7 @@ jobs:
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           KEYCHAIN_PASSWORD: brewping-ci
         run: |
+          set -euo pipefail
           CERT_PATH="$RUNNER_TEMP/brewping-cert.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/brewping-signing.keychain-db"
           echo -n "$MACOS_CERTIFICATE" | base64 --decode -o "$CERT_PATH"
@@ -121,37 +176,59 @@ jobs:
       - name: Build, sign, notarize, bundle updater artifacts
         working-directory: ${{ env.DESKTOP_DIR }}
         env:
-          # 更新签名私钥：只经 env 传入，Tauri 用它给 .app.tar.gz 生成 .sig
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # 代码签名 / 公证（与 release-mac.yml 同一套证书与 ASC 密钥）
           APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CERT_NAME }}
           APPLE_API_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
           APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
           APPLE_API_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          # 公证用 API Key 需要落成文件（Tauri 读路径）
-          printf '%s' "${{ secrets.ASC_PRIVATE_KEY }}" > "$RUNNER_TEMP/AuthKey.p8"
-          # release 配置叠加：bundle.createUpdaterArtifacts = true
-          npx tauri build --config src-tauri/tauri.release.conf.json
+          set -euo pipefail
+          # 公证凭据要落成文件（Tauri 读路径），用 env 传值避免插值
+          printf '%s' "$ASC_PRIVATE_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+          # 显式叠加：平台配置（Tauri 也会自动加载）+ release 叠加（后者优先）
+          npx tauri build \
+            --config src-tauri/tauri.macos.conf.json \
+            --config src-tauri/tauri.release.conf.json
+      - name: Verify bundle identity and updater assets
+        working-directory: ${{ env.DESKTOP_DIR }}
+        run: |
+          set -euo pipefail
+          APP=src-tauri/target/release/bundle/macos/BrewPing.app
+          test -d "$APP" || { echo "::error::缺少 .app"; exit 1; }
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+          echo "Bundle ID: $BID"
+          # 正式包绝不能是 P0 测试 ID
+          test "$BID" = "com.brewping.desktop" || {
+            echo "::error::正式包 Bundle ID 错误：$BID（应为 com.brewping.desktop）"; exit 1; }
+          echo "---- codesign ----"
+          codesign -dv --verbose=2 "$APP" 2>&1 | tee /tmp/codesign.txt
+          if grep -q "adhoc" /tmp/codesign.txt; then
+            echo "::error::正式包仍是 ad-hoc 签名：APPLE_SIGNING_IDENTITY 未生效"
+            exit 1
+          fi
+          ls -lh src-tauri/target/release/bundle/macos/*.app.tar.gz \
+                 src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+          ls -lh src-tauri/target/release/bundle/dmg/*.dmg
       - name: Emit updater fragment
         working-directory: ${{ env.DESKTOP_DIR }}
         run: |
-          set -e
+          set -euo pipefail
           TARBALL=$(ls src-tauri/target/release/bundle/macos/*.app.tar.gz | head -1)
           SIG="$TARBALL.sig"
           test -f "$SIG" || { echo "::error::缺少 .sig —— TAURI_SIGNING_PRIVATE_KEY 未配置？"; exit 1; }
           node ../../Scripts/updater-manifest.mjs fragment \
             --target darwin-aarch64 \
             --artifact "$TARBALL" --sig "$SIG" \
-            --tag "${{ needs.guard.outputs.tag }}" \
+            --tag "$TAG" \
             --out "$RUNNER_TEMP/fragments/darwin.json"
       - name: Upload assets to draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          D="${{ env.DESKTOP_DIR }}/src-tauri/target/release/bundle"
+          set -euo pipefail
+          D="$DESKTOP_DIR/src-tauri/target/release/bundle"
           gh release upload "$TAG" \
             "$D"/dmg/*.dmg \
             "$D"/macos/*.app.tar.gz \
@@ -169,10 +246,27 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      VERSION: ${{ needs.guard.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.guard.outputs.tag }}
           persist-credentials: false
+      - name: Assert checked-out revision
+        shell: bash
+        env:
+          EXPECTED_TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "checkout SHA: $(git rev-parse HEAD)"
+          echo "checkout tag: $EXPECTED_TAG"
+          ACTUAL=$(git describe --tags --exact-match 2>/dev/null || echo "NO-TAG")
+          if [ "$ACTUAL" != "$EXPECTED_TAG" ]; then
+            echo "::error::HEAD 不在 $EXPECTED_TAG 上（实际 $ACTUAL）"
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -181,37 +275,46 @@ jobs:
       - name: Install frontend deps
         working-directory: ${{ env.DESKTOP_DIR }}
         run: npm ci
-      - name: Build (NSIS + updater artifacts)
+      - name: Build (NSIS + MSI + updater artifacts)
         working-directory: ${{ env.DESKTOP_DIR }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # 可选：Authenticode（未配置时 Tauri 会产出未签名安装包并在日志里告警）
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: npx tauri build --config src-tauri/tauri.release.conf.json
+        run: |
+          npx tauri build --config src-tauri/tauri.windows.conf.json --config src-tauri/tauri.release.conf.json
+      - name: Verify installer assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          B="$DESKTOP_DIR/src-tauri/target/release/bundle"
+          SETUP=$(ls "$B"/nsis/*-setup.exe | head -1)
+          test -f "$SETUP.sig" || { echo "::error::缺少 NSIS 更新包签名"; exit 1; }
+          ls -lh "$SETUP" "$SETUP.sig"
+          ls -lh "$B"/msi/*.msi
       - name: Emit updater fragment
         working-directory: ${{ env.DESKTOP_DIR }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
           SETUP=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe | head -1)
-          SIG="$SETUP.sig"
-          test -f "$SIG" || { echo "::error::缺少 .sig —— TAURI_SIGNING_PRIVATE_KEY 未配置？"; exit 1; }
           node ../../Scripts/updater-manifest.mjs fragment \
             --target windows-x86_64 \
-            --artifact "$SETUP" --sig "$SIG" \
-            --tag "${{ needs.guard.outputs.tag }}" \
+            --artifact "$SETUP" --sig "$SETUP.sig" \
+            --tag "$TAG" \
             --out "$RUNNER_TEMP/fragments/windows.json"
       - name: Upload assets to draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.guard.outputs.tag }}
         shell: bash
         run: |
+          set -euo pipefail
+          B="$DESKTOP_DIR/src-tauri/target/release/bundle"
           gh release upload "$TAG" \
-            "${{ env.DESKTOP_DIR }}"/src-tauri/target/release/bundle/nsis/*-setup.exe \
-            "${{ env.DESKTOP_DIR }}"/src-tauri/target/release/bundle/nsis/*-setup.exe.sig \
+            "$B"/nsis/*-setup.exe \
+            "$B"/nsis/*-setup.exe.sig \
+            "$B"/msi/*.msi \
             --clobber
       - uses: actions/upload-artifact@v7
         with:
@@ -225,18 +328,23 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      VERSION: ${{ needs.guard.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.guard.outputs.tag }}
           persist-credentials: false
       - uses: actions/download-artifact@v5
         with:
           path: fragments
       - name: Merge latest.json
         run: |
+          set -euo pipefail
           node Scripts/updater-manifest.mjs merge \
             --dir fragments \
-            --version "${{ needs.guard.outputs.version }}" \
+            --version "$VERSION" \
             --out dist/latest.json
           cat dist/latest.json
       - name: Assert both platforms present
@@ -253,8 +361,8 @@ jobs:
       - name: Upload manifest + publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.guard.outputs.tag }}
         run: |
+          set -euo pipefail
           gh release upload "$TAG" dist/latest.json --clobber
-          # 只有到这里（两个平台资产 + 完整 manifest 都在）才让 Stable 客户端看见
+          # 两个平台资产 + 完整 manifest 都在了，才让 Stable 客户端看见
           gh release edit "$TAG" --draft=false

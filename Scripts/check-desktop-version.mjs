@@ -36,7 +36,9 @@ const sources = [
 ];
 
 const tag = process.argv[2]?.trim();
-const expected = tag ? tag.replace(/^v/, "") : null;
+// 桌面端正式发布 tag 形如 `desktop-v0.2.0`（与旧 Swift 版的 `v1.0.0` 分开，
+// 避免两个发布工作流抢同一个 Release）；也接受不带前缀的 `v0.2.0`。
+const expected = tag ? tag.replace(/^desktop-/, "").replace(/^v/, "") : null;
 
 let failed = false;
 console.log("桌面端版本一致性：");
@@ -55,6 +57,7 @@ if (!expected) {
 if (failed) {
   console.error(
     "\n版本必须四处一致（tauri.conf.json / Cargo.toml / package.json / git tag）。\n" +
+      "桌面端正式发布 tag 规则：desktop-vX.Y.Z（旧 Swift 版继续用 vX.Y.Z）。\n" +
       "Tauri updater 只比较 tauri.conf.json 的 version 与 latest.json 的 version。",
   );
   process.exit(1);
