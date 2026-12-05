@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use axum::http::HeaderMap;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -44,10 +44,69 @@ const REPLAY_WINDOW_SECS: i64 = 120;
 /// nonce 记忆上限，防止长时间运行后无限增长。
 const MAX_NONCES: usize = 2048;
 
+/// 配对尝试限速策略（与 SwiftUI `PairingStore.RateLimitPolicy` **逐项一致**）。
+///
+/// 数量级校验：6 位码 = 100 万种、有效期 10 分钟。单来源 5 次/5 分钟、全局
+/// 30 次/5 分钟，命中概率可以忽略；代价是攻击者能让合法用户在冷却期内
+/// 暂时配对不上（见 SECURITY.md 的边界说明）。
+///
+/// 🚨 迁移时容易漏掉这一层：Swift 版有、Rust 版曾经没有，于是「Tauri 版取代
+/// 正式版」会**静默削掉**暴力枚举防护。这里补齐，并有专门测试守住。
+#[derive(Debug, Clone, Copy)]
+struct RatePolicy {
+    /// 失败计数窗口（秒）
+    window_secs: i64,
+    /// 单来源窗口内允许的失败次数
+    max_failures_per_source: usize,
+    /// 单来源冷却时长（秒）
+    source_cooldown_secs: i64,
+    /// 全局窗口内允许的失败次数（所有来源求和）
+    max_failures_global: usize,
+    /// 全局冷却时长（秒）
+    global_cooldown_secs: i64,
+    /// 同时在册的来源上限（超出按最久未活动淘汰）
+    max_tracked_sources: usize,
+}
+
+impl Default for RatePolicy {
+    fn default() -> Self {
+        Self {
+            window_secs: 300,
+            max_failures_per_source: 5,
+            source_cooldown_secs: 60,
+            max_failures_global: 30,
+            global_cooldown_secs: 60,
+            max_tracked_sources: 256,
+        }
+    }
+}
+
+/// 一次配对兑换的结论。
+///
+/// 必须把「码错」与「被限速」分开：HTTP 层要分别回 401 / 429
+/// （429 只回「稍后再试」，不透露码对不对、也不透露是来源还是全局限速）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeOutcome {
+    Token(String),
+    InvalidCode,
+    RateLimited { retry_after_secs: i64 },
+}
+
+/// 单个来源的失败记录。
+#[derive(Debug, Clone, Default)]
+struct FailureRecord {
+    failures: Vec<DateTime<Utc>>,
+    blocked_until: Option<DateTime<Utc>>,
+    last_seen: Option<DateTime<Utc>>,
+}
+
 struct Inner {
     pairing_code: Option<String>,
     pairing_code_issued_at: Option<DateTime<Utc>>,
     seen_nonces: HashMap<String, DateTime<Utc>>,
+    failures_by_source: HashMap<String, FailureRecord>,
+    global_failures: Vec<DateTime<Utc>>,
+    global_blocked_until: Option<DateTime<Utc>>,
 }
 
 /// 配对与鉴权状态。进程内单例（`Arc<PairingStore>`）。
@@ -70,6 +129,9 @@ impl PairingStore {
                 pairing_code: None,
                 pairing_code_issued_at: None,
                 seen_nonces: HashMap::new(),
+                failures_by_source: HashMap::new(),
+                global_failures: Vec::new(),
+                global_blocked_until: None,
             }),
         }
     }
@@ -85,6 +147,9 @@ impl PairingStore {
                 pairing_code: None,
                 pairing_code_issued_at: None,
                 seen_nonces: HashMap::new(),
+                failures_by_source: HashMap::new(),
+                global_failures: Vec::new(),
+                global_blocked_until: None,
             }),
         }
     }
@@ -147,21 +212,55 @@ impl PairingStore {
             .map(|issued| issued + Duration::seconds(CODE_VALIDITY_SECS))
     }
 
-    /// 用配对码换 token。配对码一次性：换过立刻作废，避免被重复使用。
+    /// 用配对码换 token（无来源信息，所有匿名请求共用一个桶）。
+    ///
+    /// 保留这个签名是为了测试与内部调用；HTTP 层一律走 [`exchange_from`]，
+    /// 带上内核给的来源地址，才能按来源分桶限速。
     pub fn exchange(&self, input: &str) -> Option<String> {
+        match self.exchange_from(input, None) {
+            ExchangeOutcome::Token(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// 用配对码换 token（带来源地址，按来源 + 全局双层限速）。
+    ///
+    /// 规则与 SwiftUI `PairingStore.exchange(code:source:)` 逐条一致：
+    /// 1. **限速判定在比对之前** —— 被冷却的来源连"试"的机会都没有；
+    /// 2. 没有可兑换的码（未生成 / 已过期 / 已消费）时直接失败且**不计数**
+    ///    （猜一个不存在的目标不可能成功，计次只会帮攻击者锁死合法用户）；
+    /// 3. 码错误才计数；命中阈值 → 冷却 60s，并清空窗口（解封即新一轮配额）；
+    /// 4. 兑换成功 → 清掉该来源的失败记录（正常用户手滑不该带惩罚）。
+    pub fn exchange_from(&self, input: &str, source: Option<&str>) -> ExchangeOutcome {
         let mut inner = self.inner.lock().expect("pairing store poisoned");
+        let now = Utc::now();
+
+        if let Some(retry) = cooldown_remaining(&mut inner, source, now) {
+            return ExchangeOutcome::RateLimited {
+                retry_after_secs: retry,
+            };
+        }
+
+        let (Some(code), Some(issued)) = (
+            inner.pairing_code.clone(),
+            inner.pairing_code_issued_at,
+        ) else {
+            return ExchangeOutcome::InvalidCode;
+        };
+        if (now - issued).num_seconds() >= CODE_VALIDITY_SECS {
+            return ExchangeOutcome::InvalidCode;
+        }
+
         let trimmed = input.trim();
-        let code = inner.pairing_code.clone()?;
-        let issued = inner.pairing_code_issued_at?;
-        if (Utc::now() - issued).num_seconds() >= CODE_VALIDITY_SECS {
-            return None;
-        }
         if !constant_time_equals(trimmed, &code) {
-            return None;
+            record_failure(&mut inner, source, now, &RatePolicy::default());
+            return ExchangeOutcome::InvalidCode;
         }
+
         inner.pairing_code = None;
         inner.pairing_code_issued_at = None;
-        Some(self.token.clone())
+        inner.failures_by_source.remove(&source_key(source));
+        ExchangeOutcome::Token(self.token.clone())
     }
 
     // ─── Authorization ───────────────────────────────────────────────────────
@@ -256,6 +355,89 @@ impl Default for PairingStore {
 
 // ─── Internals ───────────────────────────────────────────────────────────────
 
+// ─── Rate limiting ───────────────────────────────────────────────────────────
+
+/// 来源键归一：没有地址的请求（中继隧道 / 测试）共用一个 "unknown" 桶，
+/// 避免「没地址就不限速」的缺口。
+fn source_key(source: Option<&str>) -> String {
+    match source {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// 剩余冷却秒数；无冷却返回 None（顺带清掉已过期的冷却标记）。
+fn cooldown_remaining(inner: &mut Inner, source: Option<&str>, now: DateTime<Utc>) -> Option<i64> {
+    if let Some(until) = inner.global_blocked_until {
+        if until > now {
+            return Some((until - now).num_seconds().max(1));
+        }
+        inner.global_blocked_until = None;
+    }
+    let key = source_key(source);
+    let record = inner.failures_by_source.get_mut(&key)?;
+    match record.blocked_until {
+        Some(until) if until > now => Some((until - now).num_seconds().max(1)),
+        Some(_) => {
+            record.blocked_until = None;
+            None
+        }
+        None => None,
+    }
+}
+
+fn record_failure(
+    inner: &mut Inner,
+    source: Option<&str>,
+    now: DateTime<Utc>,
+    policy: &RatePolicy,
+) {
+    let cutoff = now - Duration::seconds(policy.window_secs);
+    let key = source_key(source);
+
+    let record = inner.failures_by_source.entry(key.clone()).or_default();
+    record.failures.retain(|t| *t > cutoff);
+    record.failures.push(now);
+    record.last_seen = Some(now);
+    if record.failures.len() >= policy.max_failures_per_source {
+        record.blocked_until = Some(now + Duration::seconds(policy.source_cooldown_secs));
+        // 触发后清空窗口：冷却结束就是一轮新的配额，不会「一解封立刻再封」
+        record.failures.clear();
+    }
+
+    inner.global_failures.retain(|t| *t > cutoff);
+    inner.global_failures.push(now);
+    if inner.global_failures.len() >= policy.max_failures_global {
+        inner.global_blocked_until = Some(now + Duration::seconds(policy.global_cooldown_secs));
+        inner.global_failures.clear();
+    }
+
+    prune_sources(inner, now, policy);
+}
+
+/// 限速状态的有界性：清掉「窗口已过且无冷却」的条目，再按上限淘汰最久未活动的。
+fn prune_sources(inner: &mut Inner, now: DateTime<Utc>, policy: &RatePolicy) {
+    let cutoff = now - Duration::seconds(policy.window_secs);
+    inner.failures_by_source.retain(|_, r| {
+        let block_expired = r.blocked_until.map(|u| u <= now).unwrap_or(true);
+        !(block_expired && r.failures.iter().all(|t| *t <= cutoff))
+    });
+
+    if inner.failures_by_source.len() <= policy.max_tracked_sources {
+        return;
+    }
+    let mut ordered: Vec<(String, DateTime<Utc>)> = inner
+        .failures_by_source
+        .iter()
+        .map(|(k, v)| (k.clone(), v.last_seen.unwrap_or(now)))
+        .collect();
+    ordered.sort_by_key(|(_, seen)| *seen);
+    let overflow = inner.failures_by_source.len() - policy.max_tracked_sources;
+    for (key, _) in ordered.into_iter().take(overflow) {
+        inner.failures_by_source.remove(&key);
+    }
+}
+
 fn prune_nonces(inner: &mut Inner) {
     // 过期 nonce 直接清掉；若仍超过上限，按时间淘汰最旧的一半。
     let cutoff = Utc::now() - Duration::seconds(REPLAY_WINDOW_SECS);
@@ -314,18 +496,85 @@ fn constant_time_equals(lhs: &str, rhs: &str) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 struct Stored {
     token: String,
-    #[serde(rename = "createdAt")]
-    created_at: String,
+    /// ⚠️ 兼容两种历史形态（迁移硬门槛，见 `load_or_create_token`）：
+    /// - SwiftUI 正式版写入的是 `Date` 的默认编码 → **数值**（自 2001-01-01 起秒数）；
+    /// - Windows Tauri 版迁移前写入的是 RFC3339 **字符串**。
+    /// 若这里只收字符串，Swift 版的 `pairing.json` 会解析失败 → 生成新 token
+    /// → 所有已配对手机/手表立刻 401。
+    #[serde(rename = "createdAt", alias = "created_at", deserialize_with = "de_created_at")]
+    created_at: CreatedAt,
+}
+
+/// `createdAt` 的两种落盘形态。
+#[derive(Debug, Clone)]
+enum CreatedAt {
+    Text(String),
+    /// Swift `Date` 默认编码：自 2001-01-01 起的秒数。
+    SwiftEpoch(f64),
+}
+
+const SWIFT_REFERENCE_UNIX_SECS: f64 = 978_307_200.0;
+
+impl CreatedAt {
+    fn now() -> Self {
+        let unix = Utc::now().timestamp() as f64;
+        Self::SwiftEpoch(unix - SWIFT_REFERENCE_UNIX_SECS)
+    }
+}
+
+fn de_created_at<'de, D>(deserializer: D) -> Result<CreatedAt, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = CreatedAt;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("时间戳（RFC3339 字符串或 Swift Date 数值）")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(CreatedAt::Text(v.to_string()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(CreatedAt::Text(v))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(CreatedAt::SwiftEpoch(v))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(CreatedAt::SwiftEpoch(v as f64))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(CreatedAt::SwiftEpoch(v as f64))
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+/// 手写序列化：与 Swift 版保持同一形态（数值 `createdAt`），
+/// 这样回退到 SwiftUI 正式版时 token 仍能被读回，不会触发重新生成。
+impl Serialize for CreatedAt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CreatedAt::Text(t) => serializer.serialize_str(t),
+            CreatedAt::SwiftEpoch(secs) => serializer.serialize_f64(*secs),
+        }
+    }
 }
 
 /// 默认落盘位置：`~/.brewping/pairing.json`（与 device.json / approval.json 同目录）。
+/// 路径统一由 [`crate::services::paths`] 解析（支持 `BREWPING_HOME` 隔离）。
 fn default_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("pairing.json")
+    super::paths::file("pairing.json")
 }
 
+/// 读取既有 token（两种历史格式都认），没有则生成并落盘。
+///
+/// 🚨 迁移铁律：**已存在且合法的 token 必须原样复用**。重新生成等于吊销
+/// 所有已配对设备 —— 用户面前的表现是「手机突然连不上，要求重新扫码」。
 fn load_or_create_token(path: &PathBuf) -> String {
     if let Ok(data) = std::fs::read_to_string(path) {
         if let Ok(stored) = serde_json::from_str::<Stored>(&data) {
@@ -337,14 +586,20 @@ fn load_or_create_token(path: &PathBuf) -> String {
     let token = random_token();
     let stored = Stored {
         token: token.clone(),
-        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        created_at: CreatedAt::now(),
     };
     if let Ok(data) = serde_json::to_string_pretty(&stored) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::write(path, data).is_ok() {
-            restrict_permissions(path);
+        // 原子写：先写临时文件再 rename。半截写入会让下次启动判为损坏 → 换 token。
+        let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, data).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                restrict_permissions(path);
+            }
         }
     }
     token
@@ -598,5 +853,180 @@ mod tests {
         assert_eq!(percent_encode("a b"), "a%20b");
         assert_eq!(percent_encode("a&b=c"), "a%26b%3Dc");
         assert_eq!(percent_encode("电脑"), "%E7%94%B5%E8%84%91");
+    }
+
+    // TC-PS-15  ★ 迁移核心：读取 SwiftUI 正式版写的 pairing.json（createdAt 为数值）
+    //   读不懂 → 重新生成 token → 全部已配对设备 401。
+    #[test]
+    fn reads_swift_ui_pairing_file() {
+        let path = temp_path("swift");
+        let token = "a1b2c3d4".repeat(8); // 64 位 hex
+        // 771234567.891 = Swift Date（自 2001-01-01），≈ 2025-06-10
+        std::fs::write(
+            &path,
+            format!(r#"{{"token":"{token}","createdAt":771234567.891}}"#),
+        )
+        .unwrap();
+        let store = PairingStore::with_path(path.clone());
+        assert_eq!(
+            store.token(),
+            token,
+            "必须复用 Swift 版已落盘的 token（否则所有手机/手表要重新配对）"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-16  ★ 双向兼容：新写出的 pairing.json 必须能被 Swift 的 JSONDecoder 读回
+    //   Swift: `struct Stored { var token: String; var createdAt: Date }`（Date 默认 = 数值）
+    #[test]
+    fn written_pairing_file_is_readable_by_swift_decoder() {
+        let path = temp_path("writeback");
+        let store = PairingStore::with_path(path.clone());
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["token"].as_str(), Some(store.token()));
+        assert!(
+            raw.get("createdAt").map(|v| v.is_number()).unwrap_or(false),
+            "createdAt 必须是数值（Swift Date 默认编码），实际 {:?}",
+            raw.get("createdAt")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-17  旧 Windows 格式（RFC3339 字符串 createdAt）也能读回，不换 token
+    #[test]
+    fn reads_windows_legacy_pairing_file() {
+        let path = temp_path("winlegacy");
+        let token = "f0e1d2c3".repeat(8);
+        std::fs::write(
+            &path,
+            format!(r#"{{"token":"{token}","createdAt":"2026-09-24T02:03:04+00:00"}}"#),
+        )
+        .unwrap();
+        let store = PairingStore::with_path(path.clone());
+        assert_eq!(store.token(), token);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-18  ★ 单来源限速：连续 5 次错码后必须冷却，连**正确码**也换不到
+    //           （否则 6 位码可被在线暴力枚举）
+    #[test]
+    fn wrong_attempts_trigger_source_cooldown() {
+        let path = temp_path("ratelimit");
+        let store = PairingStore::with_path(path.clone());
+        let code = store.issue_pairing_code();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+
+        for i in 0..5 {
+            assert_eq!(
+                store.exchange_from(wrong, Some("10.0.0.7")),
+                ExchangeOutcome::InvalidCode,
+                "第 {} 次错码应是 InvalidCode",
+                i + 1
+            );
+        }
+        // 第 6 次（即使码正确）必须被冷却挡住
+        match store.exchange_from(&code, Some("10.0.0.7")) {
+            ExchangeOutcome::RateLimited { retry_after_secs } => {
+                assert!(retry_after_secs > 0 && retry_after_secs <= 60, "冷却时长应在 60s 内");
+            }
+            other => panic!("应被限速，实际 {other:?}"),
+        }
+        // 冷却期间真码仍在（码本身没被消费）——解封后合法用户还能用
+        assert!(store.current_code().is_some(), "限速不应消耗配对码");
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-19  限速按来源分桶：一个来源被冷却，不影响另一个来源
+    #[test]
+    fn cooldown_is_per_source() {
+        let path = temp_path("persource");
+        let store = PairingStore::with_path(path.clone());
+        let code = store.issue_pairing_code();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..5 {
+            let _ = store.exchange_from(wrong, Some("10.0.0.7"));
+        }
+        assert!(matches!(
+            store.exchange_from(&code, Some("10.0.0.7")),
+            ExchangeOutcome::RateLimited { .. }
+        ));
+        // 另一个来源不受牵连
+        assert_eq!(
+            store.exchange_from(&code, Some("10.0.0.8")),
+            ExchangeOutcome::Token(store.token().to_string()),
+            "不同来源不应共享冷却（按 IP 分桶）"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-20  没有可兑换的码时不计数（猜不存在目标不能帮攻击者锁死合法用户）
+    #[test]
+    fn attempts_without_active_code_do_not_count() {
+        let path = temp_path("nocodetries");
+        let store = PairingStore::with_path(path.clone());
+        for _ in 0..10 {
+            assert_eq!(
+                store.exchange_from("123456", Some("10.0.0.9")),
+                ExchangeOutcome::InvalidCode
+            );
+        }
+        // 仍然没有冷却：此刻生成码，同一个来源还能正常兑换
+        let code = store.issue_pairing_code();
+        assert_eq!(
+            store.exchange_from(&code, Some("10.0.0.9")),
+            ExchangeOutcome::Token(store.token().to_string())
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-21  兑换成功清掉该来源的失败记录（手滑不该带惩罚）
+    #[test]
+    fn success_clears_source_failures() {
+        let path = temp_path("clearonok");
+        let store = PairingStore::with_path(path.clone());
+        let code = store.issue_pairing_code();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..4 {
+            let _ = store.exchange_from(wrong, Some("10.0.0.10"));
+        }
+        assert_eq!(
+            store.exchange_from(&code, Some("10.0.0.10")),
+            ExchangeOutcome::Token(store.token().to_string())
+        );
+        // 成功后重新生成码，连错 4 次仍不应触发冷却（计数已清零）
+        let code2 = store.regenerate_pairing_code();
+        for _ in 0..4 {
+            let _ = store.exchange_from(wrong, Some("10.0.0.10"));
+        }
+        assert_eq!(
+            store.exchange_from(&code2, Some("10.0.0.10")),
+            ExchangeOutcome::Token(store.token().to_string()),
+            "成功兑换后计数应清零，不能「攒够 5 次就封」"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // TC-PS-22  全局限速：多来源轮流猜，累计 30 次后全体冷却（防换源绕过）
+    #[test]
+    fn global_limit_blocks_after_many_sources() {
+        let path = temp_path("global");
+        let store = PairingStore::with_path(path.clone());
+        let code = store.issue_pairing_code();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for i in 0..30 {
+            let src = format!("10.0.1.{}", i);
+            assert_eq!(
+                store.exchange_from(wrong, Some(&src)),
+                ExchangeOutcome::InvalidCode,
+                "第 {i} 个来源的首次错码不应被冷却"
+            );
+        }
+        // 一个全新的来源也必须被全局冷却挡住
+        assert!(matches!(
+            store.exchange_from(&code, Some("10.0.2.1")),
+            ExchangeOutcome::RateLimited { .. }
+        ));
+        let _ = std::fs::remove_file(path);
     }
 }

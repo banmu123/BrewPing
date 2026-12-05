@@ -510,11 +510,9 @@ struct Stored {
 }
 
 /// 默认落盘位置：`~/.brewping/approval.json`（与 device.json / pairing.json 同目录）。
+/// 路径统一由 [`crate::services::paths`] 解析（支持 `BREWPING_HOME` 隔离）。
 fn default_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("approval.json")
+    super::paths::file("approval.json")
 }
 
 fn load_stored(path: &PathBuf) -> Inner {

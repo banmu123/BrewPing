@@ -474,10 +474,7 @@ impl From<Stored> for StoredSnapshot {
 }
 
 fn default_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("model_providers.json")
+    super::paths::file("model_providers.json")
 }
 
 fn load(path: &PathBuf) -> Stored {

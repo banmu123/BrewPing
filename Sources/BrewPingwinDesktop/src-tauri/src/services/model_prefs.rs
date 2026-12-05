@@ -98,10 +98,7 @@ impl Default for ModelPrefs {
 }
 
 fn default_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("models.json")
+    super::paths::file("models.json")
 }
 
 fn load(path: &PathBuf) -> (HashMap<String, String>, HashMap<String, String>) {

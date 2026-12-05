@@ -72,10 +72,7 @@ impl Default for WorkdirPrefs {
 }
 
 fn default_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("workdirs.json")
+    super::paths::file("workdirs.json")
 }
 
 fn load(path: &PathBuf) -> HashMap<String, String> {

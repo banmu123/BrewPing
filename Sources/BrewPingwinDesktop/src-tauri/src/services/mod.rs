@@ -22,6 +22,7 @@ pub mod model_proxy;
 pub mod model_transform;
 pub mod opencode_config;
 pub mod pairing_store;
+pub mod paths;
 pub mod pi_config;
 pub mod proc;
 pub mod provider_catalog;

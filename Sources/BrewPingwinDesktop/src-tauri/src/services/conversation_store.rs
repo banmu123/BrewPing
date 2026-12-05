@@ -549,10 +549,7 @@ fn summaries(inner: &HashMap<String, Conversation>) -> Vec<ConversationSummary> 
 }
 
 fn default_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".brewping")
-        .join("conversations")
+    super::paths::subdir("conversations")
 }
 
 /// 从目录加载全部对话文件。index.json 只是缓存：损坏 / 缺失时直接从
