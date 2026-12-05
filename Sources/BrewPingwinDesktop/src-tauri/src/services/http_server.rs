@@ -422,6 +422,19 @@ async fn handle_not_found(method: axum::http::Method, uri: axum::http::Uri) -> R
 /// - 任何平台都不用 `SO_REUSEPORT`：端口真被别的监听进程占用时应当明确回落，
 ///   而不是悄悄共享流量。
 fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = configure_socket(addr)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
+/// 创建并配置监听 socket（**不 bind**）。
+///
+/// 抽出来是为了让平台测试能直接查询真实 socket option（而不是只读代码注释）：
+/// Unix 应看到 `SO_REUSEADDR=true`；Windows 应看到 `SO_REUSEADDR=false` 且
+/// `SO_EXCLUSIVEADDRUSE=true`。
+fn configure_socket(addr: SocketAddr) -> std::io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = if addr.is_ipv4() {
         Domain::IPV4
@@ -441,10 +454,7 @@ fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
         socket.set_reuse_address(true)?;
     }
 
-    socket.bind(&addr.into())?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-    tokio::net::TcpListener::from_std(socket.into())
+    Ok(socket)
 }
 
 /// Windows 专属：`SO_EXCLUSIVEADDRUSE`（= -5），必须在 bind **之前**设置。
@@ -1486,13 +1496,17 @@ mod tests {
     /// 而裸 TCP 测试体必须自己拼鉴权头，因此这里注入一个可预期的 token。
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    // TC-HS-00  监听 socket 必须带 SO_REUSEADDR
+    // TC-HS-00（Unix）：监听 socket 必须带 SO_REUSEADDR
     //
     // 这是「更新安装失败后原端口恢复」的前提：上一轮连接会让本端进入 TIME_WAIT，
     // 没有该选项时立即重新 bind 会 EADDRINUSE，端口漂到 +1，手机端记住的地址失效。
     // （CI 上曾被 `lifecycle::stop_then_start_restores_on_same_port` 抓到。）
+    //
+    // 🚨 仅 Unix：Windows 语义完全不同，生产代码显式关闭 reuse 并设置
+    // SO_EXCLUSIVEADDRUSE —— 对应的真实 socket option 检查见 TC-HS-W00。
+    #[cfg(unix)]
     #[tokio::test]
-    async fn listener_sets_reuse_address() {
+    async fn unix_listener_sets_reuse_address() {
         let port = next_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let listener = bind_listener(addr).expect("bind");
@@ -1501,7 +1515,59 @@ mod tests {
         assert_eq!(
             sock.reuse_address().expect("query SO_REUSEADDR"),
             true,
-            "监听 socket 必须开启 SO_REUSEADDR，否则 TIME_WAIT 会挡住原端口恢复"
+            "Unix 监听 socket 必须开启 SO_REUSEADDR，否则 TIME_WAIT 会挡住原端口恢复"
+        );
+    }
+
+    // Windows 下用原生 getsockopt 查询**真实** socket option，不靠代码注释。
+    #[cfg(windows)]
+    fn get_bool_sockopt(socket: &socket2::Socket, optname: i32) -> std::io::Result<bool> {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xffff;
+        unsafe extern "system" {
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut u8,
+                optlen: *mut i32,
+            ) -> i32;
+        }
+        let mut value: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        let rc = unsafe {
+            getsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                optname,
+                &mut value as *mut i32 as *mut u8,
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            Ok(value != 0)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    // TC-HS-W00（Windows）：真实 socket option 必须与生产语义一致
+    #[cfg(windows)]
+    #[test]
+    fn windows_socket_options_are_exclusive() {
+        const SO_REUSEADDR: i32 = 0x0004;
+        const SO_EXCLUSIVEADDRUSE: i32 = -5;
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = configure_socket(addr).expect("configure socket");
+        assert_eq!(
+            get_bool_sockopt(&socket, SO_REUSEADDR).expect("query SO_REUSEADDR"),
+            false,
+            "Windows 绝不能用 SO_REUSEADDR（会允许第二个 socket 抢占端口）"
+        );
+        assert_eq!(
+            get_bool_sockopt(&socket, SO_EXCLUSIVEADDRUSE).expect("query SO_EXCLUSIVEADDRUSE"),
+            true,
+            "Windows 必须用 SO_EXCLUSIVEADDRUSE 保证端口独占"
         );
     }
 
@@ -1540,6 +1606,46 @@ mod tests {
             "Windows 的 SO_EXCLUSIVEADDRUSE 必须阻止第二个监听者"
         );
         drop(first);
+    }
+
+    // TC-HS-W01b（Windows）：**端口劫持攻击模拟** —— 其他本地进程主动打开
+    // SO_REUSEADDR 也不能抢走 BrewPing 已独占的 0.0.0.0:port。
+    // 这正是 Windows 与 Unix 语义不同的危险点，必须有真实 bind 断言。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reuseaddr_attacker_cannot_hijack_port() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let port = next_port();
+        let addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+        let production = bind_listener(addr).expect("BrewPing 生产 listener");
+
+        let attacker =
+            Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("攻击者 socket");
+        attacker
+            .set_reuse_address(true)
+            .expect("攻击者设置 SO_REUSEADDR");
+        assert!(
+            attacker.bind(&addr.into()).is_err(),
+            "即使攻击者启用 SO_REUSEADDR，也不得抢占 BrewPing 的独占监听"
+        );
+        drop(production);
+    }
+
+    // TC-HS-01b（Unix）：同样验证 0.0.0.0 上的第二个监听者无法共享
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_reuseaddr_cannot_share_wildcard_port() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let port = next_port();
+        let addr: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+        let production = bind_listener(addr).expect("生产 listener");
+        let attacker = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        attacker.set_reuse_address(true).unwrap();
+        assert!(
+            attacker.bind(&addr.into()).is_err(),
+            "Unix 的 SO_REUSEADDR 也不允许两个活着的 listener 共享端口"
+        );
+        drop(production);
     }
 
     // TC-HS-W02  Windows：正常停止 → 重启后仍在原端口
@@ -1595,15 +1701,16 @@ mod tests {
         handle.abort();
         let _ = handle.await; // 等 listener 真正 drop
 
+        // 与 lifecycle 恢复路径保持同一个有界窗口：40×250ms = 10s
         let mut recovered = None;
-        for _ in 0..20 {
+        for _ in 0..40 {
             if let Ok(pair) = start_server_strict(test_state(), port, None).await {
                 recovered = Some(pair);
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        let (bound, h) = recovered.expect("5s 内应恢复原端口");
+        let (bound, h) = recovered.expect("10s 内应恢复原端口");
         assert_eq!(bound, port, "TIME_WAIT 不得导致端口漂移");
         h.abort();
     }

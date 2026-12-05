@@ -93,13 +93,15 @@ pub async fn start_services(handles: &ServiceHandles) -> Result<(), String> {
             .await
             {
                 Ok(pair) => break pair,
-                Err(_) if attempt < 20 => {
+                // Windows 的 SO_EXCLUSIVEADDRUSE 下，已接受连接关闭后端口可能
+                // 短暂不可复用；有界等 10s（40×250ms），仍失败才回落并告警。
+                Err(_) if attempt < 40 => {
                     attempt += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 Err(_) => {
                     log::warn!(
-                        "[lifecycle] 原端口 {port} 在 5s 内无法恢复（可能被其他真实监听进程占用）；回落到备用端口。手机端需要重新获取地址！"
+                        "[lifecycle] 原端口 {port} 在 10s 内无法恢复（可能被其他真实监听进程占用）；回落到备用端口。手机端需要重新获取地址！"
                     );
                     break crate::services::http_server::start_server(
                         handles.state.clone(),
