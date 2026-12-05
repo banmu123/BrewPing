@@ -96,6 +96,11 @@ jobs:
             dist/*.dmg
             dist/*.dmg.sha256
           generate_release_notes: true
+          # 🚨 更新渠道隔离：Latest Release 是全仓库共享的，SwiftUI 的 v* 发布
+          # **绝不能**抢占 Tauri updater 使用的 releases/latest 指针。
+          # 这只影响本 workflow 将来创建/更新的 Release；历史 v1.0.0 资产与
+          # 下载链接一律不动。Tauri 正式发布由 release-desktop.yml 显式 --latest=true。
+          make_latest: false
 
       - name: Upload artifacts (manual run)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
