@@ -1298,6 +1298,14 @@ async fn install_update(
     Ok(update.manager.clone().install().await)
 }
 
+/// 明确放弃当前更新（清 pending 与已下载字节），解锁后续检查。
+#[tauri::command]
+async fn reset_update(
+    update: tauri::State<'_, UpdateHandle>,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.clone().reset().await)
+}
+
 /// 「稍后提醒」：记住该版本，后续更高版本仍会提示。
 #[tauri::command]
 fn dismiss_update(
@@ -1461,13 +1469,8 @@ pub fn run() {
                 model_proxy: model_proxy.clone(),
             };
 
-            // Clone Arc handles BEFORE app.manage(core) consumes core
-            let port_handle = core.http_port.clone();
-            let server_handle = core.server_handle.clone();
-            let mdns_flag = core.mdns_running.clone();
-            let mdns_slot = core.mdns.clone();
-            let runtime_state_handle = core.runtime_state.clone();
-
+            // 句柄不再在 setup 里手工克隆：服务启停统一走
+            // `start_services_with_ui` / `shutdown_services_async`（内部从 State 取）
             app.manage(core);
 
             // 主窗口底色：decorations=false，WebView2 首帧渲染前是纯白，
@@ -1568,11 +1571,27 @@ pub fn run() {
                 }));
             }
             {
-                // 安装前：持久化探测 + 停后台服务。任何一步失败都会**中止安装**。
+                // 安装前：数据检查（不停服务，失败即取消且应用照常可用）
                 let handle = app.handle().clone();
                 update_manager.set_pre_install_hook(Arc::new(move || {
                     let handle = handle.clone();
                     Box::pin(async move { prepare_for_update(&handle).await })
+                }));
+            }
+            {
+                // 检查通过后、安装前：停 HTTP + mDNS
+                let handle = app.handle().clone();
+                update_manager.set_suspend_hook(Arc::new(move || {
+                    let handle = handle.clone();
+                    Box::pin(async move { suspend_services_for_update(&handle).await })
+                }));
+            }
+            {
+                // 安装失败（应用还活着）→ 恢复服务；幂等，不会起第二套
+                let handle = app.handle().clone();
+                update_manager.set_resume_hook(Arc::new(move || {
+                    let handle = handle.clone();
+                    Box::pin(async move { resume_services_after_failed_update(&handle).await })
                 }));
             }
             app.manage(UpdateHandle {
@@ -1614,101 +1633,15 @@ pub fn run() {
             // 若上次会话留下了未过期的配对码，保持托盘同步（不主动生成新码）。
             services::tray::update_tray_pairing(app.handle(), app_state.pairing.current_code().as_deref());
 
-            // Start HTTP server in background
-            let state_for_server = app_state.clone();
-            let identity_clone = identity.clone();
-            let device_name_clone = device_name.clone();
-            let lan_ip_clone = lan_ip.clone();
-            let default_agent_clone = default_agent.clone();
-
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let lan_for_server = if lan_ip_clone != "0.0.0.0" {
-                    Some(lan_ip_clone.as_str())
-                } else {
-                    None
-                };
-
-                match services::http_server::start_server(
-                    state_for_server.clone(),
-                    port,
-                    lan_for_server,
-                )
-                .await
-                {
-                    Ok((bound_port, srv_handle)) => {
-                        // Update port
-                        {
-                            let mut p = port_handle.write().await;
-                            *p = bound_port;
-                        }
-                        {
-                            let mut h = server_handle.write().await;
-                            *h = Some(srv_handle);
-                        }
-
-                        // Start mDNS broadcasting
-                        let mut mdns = services::mdns_broadcast::MdnsBroadcaster::new();
-                        let lan_for_mdns = if lan_ip_clone != "0.0.0.0" {
-                            lan_ip_clone.clone()
-                        } else {
-                            "127.0.0.1".to_string()
-                        };
-
-                        let mdns_ok = match mdns.start(
-                            bound_port,
-                            &identity_clone.device_id,
-                            &device_name_clone,
-                            &lan_for_mdns,
-                            &default_agent_clone,
-                        ) {
-                            Ok(()) => {
-                                let mut flag = mdns_flag.write().await;
-                                *flag = true;
-                                log::info!("mDNS broadcasting started");
-                                true
-                            }
-                            Err(e) => {
-                                log::error!("mDNS start failed: {}", e);
-                                false
-                            }
-                        };
-
-                        // HTTP 服务已经在 accept 了 —— 这才算 online。
-                        {
-                            let mut state = runtime_state_handle
-                                .write()
-                                .expect("runtime state poisoned");
-                            *state = RuntimeState::Online;
-                        }
-                        services::tray::update_tray_status(
-                            &handle,
-                            if mdns_ok { "在线" } else { "在线（mDNS 失败）" },
-                            bound_port,
-                            &device_name_clone,
-                            &lan_ip_clone,
-                        );
-                        let _ = handle.emit("runtime-state-changed", "online");
-
-                        // 存进 DesktopCore 而不是 mem::forget：退出时要能 stop()，
-                        // 否则 mDNS 记录会残留到 daemon 自己超时。
-                        if mdns_ok {
-                            *mdns_slot.lock().await = Some(mdns);
-                        }
+            // Start HTTP server + mDNS in background（与「安装失败恢复」同一条路径）
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = start_services_with_ui(&handle).await {
+                        log::error!("后台服务启动失败：{e}");
                     }
-                    Err(e) => {
-                        log::error!("HTTP server failed: {}", e);
-                        {
-                            let mut state = runtime_state_handle
-                                .write()
-                                .expect("runtime state poisoned");
-                            *state = RuntimeState::Offline;
-                        }
-                        services::tray::update_tray_status(&handle, "启动失败", 0, &device_name_clone, "0.0.0.0");
-                        let _ = handle.emit("runtime-state-changed", "offline");
-                    }
-                }
-            });
+                });
+            }
 
             // 启动耗时埋点（见 setup 开头）：setup 现在应当是亚秒级；
             // agent 探测的耗时单独由后台任务里的
@@ -1796,6 +1729,7 @@ pub fn run() {
             download_update,
             install_update,
             dismiss_update,
+            reset_update,
             relaunch_app,
         ])
         .build(tauri::generate_context!())
@@ -1818,19 +1752,47 @@ pub async fn shutdown_services_async(app: &tauri::AppHandle) {
     let Some(core) = app.try_state::<DesktopCore>() else {
         return;
     };
-    let server = core.server_handle.clone();
-    let mdns = core.mdns.clone();
-    let runtime = core.runtime_state.clone();
-    if let Some(handle) = server.write().await.take() {
-        handle.abort();
+    services::lifecycle::stop_services(&services::lifecycle::ServiceHandles::from_core(&core)).await;
+}
+
+/// 启动 / 恢复后台服务（HTTP + mDNS），并同步托盘与前端状态。
+///
+/// 幂等：服务已在运行时直接返回 Ok（见 `lifecycle::start_services` 的两道闸门）。
+/// 更新安装失败后的恢复走的就是这里 —— 与开机启动同一条路径，不会出现
+/// 「恢复出来的服务少注册了 mDNS」这类分叉。
+pub async fn start_services_with_ui(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(core) = app.try_state::<DesktopCore>() else {
+        return Err("DesktopCore 尚未初始化".to_string());
+    };
+    let handles = services::lifecycle::ServiceHandles::from_core(&core);
+    let device_name = handles.device_name.clone();
+    let lan_ip = handles.lan_ip.read().await.clone();
+    let port_before = *handles.http_port.read().await;
+    services::tray::update_tray_status(app, "正在启动…", port_before, &device_name, &lan_ip);
+
+    match services::lifecycle::start_services(&handles).await {
+        Ok(()) => {
+            let port = *handles.http_port.read().await;
+            let mdns_ok = *handles.mdns_running.read().await;
+            services::tray::update_tray_status(
+                app,
+                if mdns_ok { "在线" } else { "在线（mDNS 失败）" },
+                port,
+                &device_name,
+                &lan_ip,
+            );
+            use tauri::Emitter;
+            let _ = app.emit("runtime-state-changed", "online");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("HTTP server failed: {e}");
+            services::tray::update_tray_status(app, "启动失败", 0, &device_name, "0.0.0.0");
+            use tauri::Emitter;
+            let _ = app.emit("runtime-state-changed", "offline");
+            Err(e)
+        }
     }
-    if let Some(mut broadcaster) = mdns.lock().await.take() {
-        broadcaster.stop();
-    }
-    if let Ok(mut state) = runtime.write() {
-        *state = RuntimeState::Offline;
-    }
-    log::info!("后台服务已停止（HTTP + mDNS）");
 }
 
 /// 同步版本：供托盘菜单 / RunEvent 这类**同步**回调调用。
@@ -1841,12 +1803,15 @@ pub fn shutdown_services(app: &tauri::AppHandle) {
     tauri::async_runtime::block_on(shutdown_services_async(app));
 }
 
-/// 更新安装前的持久化 / 收尾（任何一步失败都必须中止安装）。
+/// 更新安装前的**数据**检查（不碰服务！）。
 ///
 /// 1. 数据目录可写（原子落盘探测）—— 更新后第一次启动会直接写 `~/.brewping`；
-/// 2. 关键文件可读（`device.json` / `pairing.json`：手机端配对靠它们）；
-/// 3. 停掉 HTTP + mDNS：安装期间不再接受命令，也避免端口被旧进程占着。
-async fn prepare_for_update(app: &tauri::AppHandle) -> Result<(), String> {
+/// 2. 关键文件可读（`device.json` / `pairing.json`：手机端配对靠它们）。
+///
+/// 🚨 这里**不停** HTTP/mDNS：检查失败时更新会被取消，应用必须原样可用。
+/// 停服务在「检查通过之后、安装之前」由 [`suspend_services_for_update`] 完成，
+/// 失败时由 resume 钩子恢复。
+async fn prepare_for_update(_app: &tauri::AppHandle) -> Result<(), String> {
     let dir = services::paths::brewping_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("数据目录不可写：{e}"))?;
     let probe = dir.join(".update-write-probe");
@@ -1858,8 +1823,22 @@ async fn prepare_for_update(app: &tauri::AppHandle) -> Result<(), String> {
             std::fs::read(&path).map_err(|e| format!("{name} 不可读：{e}"))?;
         }
     }
+    Ok(())
+}
+
+/// 安装前停后台服务（让安装器独占文件/端口）。
+async fn suspend_services_for_update(app: &tauri::AppHandle) -> Result<(), String> {
     shutdown_services_async(app).await;
     Ok(())
+}
+
+/// 安装失败后的服务恢复（幂等；失败只记日志，不覆盖原始错误）。
+async fn resume_services_after_failed_update(app: &tauri::AppHandle) {
+    if let Err(e) = start_services_with_ui(app).await {
+        log::error!("[update] 安装失败后恢复后台服务失败：{e}");
+    } else {
+        log::info!("[update] 安装失败，后台服务已恢复");
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod folder_api;
 pub mod folder_browser;
 pub mod http_server;
 pub mod lan_address;
+pub mod lifecycle;
 pub mod mdns_broadcast;
 pub mod model_list;
 pub mod model_prefs;
