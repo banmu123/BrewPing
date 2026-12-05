@@ -121,6 +121,11 @@ jobs:
     name: macOS desktop (Tauri) · Rust tests + build
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      # 测试隔离：数据目录与端口都不碰默认值（默认是用户真实 ~/.brewping + 8787）。
+      # 单元测试本身用临时目录，这里再兜一层，防止将来新增的集成用例误写真实数据。
+      BREWPING_HOME: ${{ runner.temp }}/brewping-ci-home
+      BREWPING_PORT: "18787"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -176,6 +181,22 @@ jobs:
           test -f "$BIN" || { echo "::error::missing $BIN"; exit 1; }
           file "$BIN"
           lipo -info "$BIN" 2>/dev/null || true
+      - name: Tauri test bundle (no signing secrets, isolated IDs)
+        # 不叠加 tauri.release.conf.json：走 macOS 平台配置 → ad-hoc 签名 +
+        # com.brewping.desktop.p0test 隔离 Bundle ID，不产出 updater 产物。
+        # 目的是「打包链路本身没坏」，**不等于**正式签名/公证已验证。
+        working-directory: Sources/BrewPingwinDesktop
+        run: |
+          npx tauri build --config src-tauri/tauri.macos.conf.json --bundles app
+          APP=src-tauri/target/release/bundle/macos/BrewPing.app
+          test -d "$APP" || { echo "::error::缺少 .app"; exit 1; }
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+          echo "test bundle id: $BID"
+          test "$BID" = "com.brewping.desktop.p0test" || {
+            echo "::error::测试包 Bundle ID 不是隔离 ID：$BID"; exit 1; }
+          if ls src-tauri/target/release/bundle/macos/*.app.tar.gz >/dev/null 2>&1; then
+            echo "::error::测试构建不应产出 updater 产物"; exit 1
+          fi
 
   android:
     name: Android · unit tests + phone/Wear builds
@@ -259,6 +280,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Desktop version consistency
+        # tag 由发布工作流校验；这里守「三份文件彼此一致」
+        run: node Scripts/check-desktop-version.mjs
+      - name: Tauri release config resolves correctly
+        # 纯静态：复算 base + platform + release 三层合并，断言正式 Bundle ID /
+        # 双平台产物 / updater 开关 / Windows 安装选项 —— 不需要任何签名密钥。
+        run: node Scripts/check-tauri-release-config.mjs
+      - name: Workflow injection check
+        # run: 块里出现 ${{ … }} 即有命令注入风险（发布流程会碰到签名私钥）
+        run: node Scripts/check-workflow-injection.mjs
       - name: LICENSE is present
         run: |
           test -f LICENSE || { echo "::error::LICENSE file is missing"; exit 1; }
