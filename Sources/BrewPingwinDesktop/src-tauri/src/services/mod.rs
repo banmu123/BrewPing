@@ -30,4 +30,5 @@ pub mod single_instance;
 pub mod terminal_state;
 pub mod tray;
 pub mod tray_icon_data;
+pub mod update_service;
 pub mod workdir_prefs;

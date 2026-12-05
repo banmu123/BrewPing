@@ -11,8 +11,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+# 🚨 钉死 2.11.5，不写 `"2"`：新增 updater 插件时 `"2"` 会把 tauri 顶到 2.13
+# （连带 wry / webview2-com / windows 全套升级），而 Windows 构建本阶段无法验证。
+# 升级 tauri 应当是**单独一次**、带 Windows CI 与真机验证的改动。
+tauri = { version = "=2.11.5", features = ["tray-icon"] }
 tauri-plugin-shell = "2"
+# 应用内更新：官方插件（签名校验 + 增量下载/安装 + 平台安装器生命周期全部内置）。
+# 不自己实现下载/覆盖/执行脚本 —— 见 services/update_service.rs 顶部说明。
+tauri-plugin-updater = "2"
+# 更新安装后重启进程（macOS 显式 relaunch；Windows 由安装器接管，不重复重启）
+tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"

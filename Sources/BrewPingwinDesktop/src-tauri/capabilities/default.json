@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口默认能力：核心事件/应用 + 无边框窗口控制（最小化/最大化/关闭/拖拽）。",
+  "description": "主窗口默认能力：核心事件/应用 + 无边框窗口控制 + 更新/进程官方 API。",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -10,6 +10,8 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
-    "shell:allow-open"
+    "shell:allow-open",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

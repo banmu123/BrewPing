@@ -45,6 +45,14 @@ pub enum RuntimeState {
     Offline,
 }
 
+/// 更新系统的句柄（Tauri `State`）。
+///
+/// 只暴露一个 `Arc<UpdateManager>`：状态机、下载、安装全在它内部，
+/// 前端拿到的只是快照。
+pub struct UpdateHandle {
+    pub manager: Arc<services::update_service::UpdateManager>,
+}
+
 /// Desktop core state accessible from Tauri commands.
 pub struct DesktopCore {
     pub state: AppState,
@@ -1253,6 +1261,60 @@ async fn fetch_provider_models(
 // ─── App Entry Point ─────────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ─── 应用内更新（命令层只是状态机的入口，不持有任何状态）─────────────────────
+
+/// 读取当前更新快照（前端挂载时先拿一次，之后靠 `update-state-changed` 事件）。
+#[tauri::command]
+async fn get_update_state(
+    update: tauri::State<'_, UpdateHandle>,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.snapshot())
+}
+
+/// 检查更新。`manual = true` 绕过 24h 缓存（设置页的「检查更新」用它）。
+///
+/// 检查中 / 下载中 / 安装中调用本命令只会返回当前快照，不会发起第二次请求。
+#[tauri::command]
+async fn check_for_updates(
+    update: tauri::State<'_, UpdateHandle>,
+    manual: Option<bool>,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.clone().check(manual.unwrap_or(true)).await)
+}
+
+/// 下载更新（必须由用户点击触发；重复调用在互斥处被拒）。
+#[tauri::command]
+async fn download_update(
+    update: tauri::State<'_, UpdateHandle>,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.clone().download().await)
+}
+
+/// 安装更新并收尾（macOS 重启 / Windows 退出交给安装器）。
+#[tauri::command]
+async fn install_update(
+    update: tauri::State<'_, UpdateHandle>,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.clone().install().await)
+}
+
+/// 「稍后提醒」：记住该版本，后续更高版本仍会提示。
+#[tauri::command]
+fn dismiss_update(
+    update: tauri::State<'_, UpdateHandle>,
+    version: String,
+) -> Result<services::update_service::UpdateSnapshot, String> {
+    Ok(update.manager.dismiss(&version))
+}
+
+/// 兜底重启（仅在「安装成功但自动重启失败」时由界面调用；macOS 重新拉起进程）。
+///
+/// Windows 不走这里：安装器负责重启，这里的按钮不会出现。
+#[tauri::command]
+fn relaunch_app(app: tauri::AppHandle) {
+    app.restart()
+}
+
 pub fn run() {
     env_logger::init();
 
@@ -1268,6 +1330,11 @@ pub fn run() {
     // 在 setup 内部读取：闭包必须 'static，不能借用外部的局部变量。
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        // 进程重启（macOS 更新后 relaunch 走 tauri 的 process 能力；插件同时给
+        // 前端提供官方 API，权限在 capabilities/default.json 里显式声明）
+        .plugin(tauri_plugin_process::init())
+        // 应用内更新：签名校验/下载/安装全部由官方插件完成（见 services/update_service.rs）
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let port = services::paths::port();
             if services::paths::is_isolated() {
@@ -1483,6 +1550,65 @@ pub fn run() {
             });
 
             // Setup system tray FIRST so TrayHandles are registered before async task
+            // ── 应用内更新：状态机 + 官方 updater 适配 ──────────────────────
+            // 状态的唯一来源在 `UpdateManager`；前端只读快照。
+            let update_backend: Arc<dyn services::update_service::UpdateBackend> = Arc::new(
+                services::update_service::TauriUpdaterBackend::new(app.handle().clone()),
+            );
+            let update_manager = services::update_service::UpdateManager::new(
+                update_backend,
+                services::paths::file("update.json"),
+            );
+            {
+                // 每次状态变化 → 前端整体替换（不做增量拼接，避免两套状态打架）
+                let handle = app.handle().clone();
+                update_manager.set_sink(Arc::new(move |snapshot| {
+                    use tauri::Emitter;
+                    let _ = handle.emit("update-state-changed", snapshot.clone());
+                }));
+            }
+            {
+                // 安装前：持久化探测 + 停后台服务。任何一步失败都会**中止安装**。
+                let handle = app.handle().clone();
+                update_manager.set_pre_install_hook(Arc::new(move || {
+                    let handle = handle.clone();
+                    Box::pin(async move { prepare_for_update(&handle).await })
+                }));
+            }
+            app.manage(UpdateHandle {
+                manager: update_manager.clone(),
+            });
+            // 启动时把「能否接收更新」讲清楚：维护者排查时第一眼就能看到原因
+            {
+                let initial = update_manager.snapshot();
+                if initial.supported {
+                    log::info!(
+                        "[update] 应用内更新已启用（当前版本 {}，开发模式={}）",
+                        initial.current_version,
+                        initial.dev_mode
+                    );
+                } else {
+                    log::warn!(
+                        "[update] 应用内更新不可用：{}",
+                        initial.unsupported_reason.unwrap_or_default()
+                    );
+                }
+            }
+
+            // 自动检查：启动 8 秒后一次，此后每 24h。
+            // 开发模式**不跑**（否则每次 `npm run tauri dev` 都去请求线上 manifest），
+            // 设置页的手动检查在开发模式下仍然可用（便于验证网络/错误分支）。
+            if !cfg!(debug_assertions) {
+                let periodic = update_manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(services::update_service::AUTO_CHECK_DELAY).await;
+                    loop {
+                        let _ = periodic.clone().check(false).await;
+                        tokio::time::sleep(services::update_service::AUTO_CHECK_INTERVAL).await;
+                    }
+                });
+            }
+
             services::tray::setup_system_tray(app.handle())?;
             services::tray::update_tray_status(app.handle(), "正在启动…", port, &device_name, &lan_ip);
             // 若上次会话留下了未过期的配对码，保持托盘同步（不主动生成新码）。
@@ -1665,6 +1791,12 @@ pub fn run() {
             save_pi_provider,
             delete_pi_provider,
             activate_pi_provider,
+            get_update_state,
+            check_for_updates,
+            download_update,
+            install_update,
+            dismiss_update,
+            relaunch_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -1679,28 +1811,55 @@ pub fn run() {
 
 /// 优雅停止后台服务：HTTP accept 循环 + mDNS 广播。
 ///
-/// 退出路径共用（托盘「退出」、`Cmd+Q`、`app.exit`）。
+/// 退出路径共用（托盘「退出」、`Cmd+Q`、`app.exit`、**安装更新前**）。
 /// HTTP 任务与 mDNS daemon 都是后台线程/任务：不显式停止的话，进程被回收前
 /// 它们仍会占着端口与 Bonjour 记录（重启用时可能连到"还没散场"的旧记录）。
-pub fn shutdown_services(app: &tauri::AppHandle) {
+pub async fn shutdown_services_async(app: &tauri::AppHandle) {
     let Some(core) = app.try_state::<DesktopCore>() else {
         return;
     };
     let server = core.server_handle.clone();
     let mdns = core.mdns.clone();
     let runtime = core.runtime_state.clone();
-    tauri::async_runtime::block_on(async move {
-        if let Some(handle) = server.write().await.take() {
-            handle.abort();
-        }
-        if let Some(mut broadcaster) = mdns.lock().await.take() {
-            broadcaster.stop();
-        }
-    });
+    if let Some(handle) = server.write().await.take() {
+        handle.abort();
+    }
+    if let Some(mut broadcaster) = mdns.lock().await.take() {
+        broadcaster.stop();
+    }
     if let Ok(mut state) = runtime.write() {
         *state = RuntimeState::Offline;
     }
     log::info!("后台服务已停止（HTTP + mDNS）");
+}
+
+/// 同步版本：供托盘菜单 / RunEvent 这类**同步**回调调用。
+///
+/// 🚨 不要在 async 上下文里调用它（`block_on` 会 panic）。安装更新前的清理
+/// 走 [`shutdown_services_async`]。
+pub fn shutdown_services(app: &tauri::AppHandle) {
+    tauri::async_runtime::block_on(shutdown_services_async(app));
+}
+
+/// 更新安装前的持久化 / 收尾（任何一步失败都必须中止安装）。
+///
+/// 1. 数据目录可写（原子落盘探测）—— 更新后第一次启动会直接写 `~/.brewping`；
+/// 2. 关键文件可读（`device.json` / `pairing.json`：手机端配对靠它们）；
+/// 3. 停掉 HTTP + mDNS：安装期间不再接受命令，也避免端口被旧进程占着。
+async fn prepare_for_update(app: &tauri::AppHandle) -> Result<(), String> {
+    let dir = services::paths::brewping_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("数据目录不可写：{e}"))?;
+    let probe = dir.join(".update-write-probe");
+    std::fs::write(&probe, b"ok").map_err(|e| format!("数据目录不可写：{e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    for name in ["device.json", "pairing.json"] {
+        let path = dir.join(name);
+        if path.exists() {
+            std::fs::read(&path).map_err(|e| format!("{name} 不可读：{e}"))?;
+        }
+    }
+    shutdown_services_async(app).await;
+    Ok(())
 }
 
 #[cfg(test)]
