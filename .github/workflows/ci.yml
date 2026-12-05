@@ -117,6 +117,63 @@ jobs:
             exit "$status"
           fi
 
+  macos-tauri:
+    name: macOS desktop (Tauri) · Rust tests + build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # 与 windows job 完全相同的准备步骤：桌面端是同一份前端 + 同一份 Rust crate，
+      # 只是 `tauri.macos.conf.json` 覆盖了产物形态（.app/.dmg）。
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: Sources/BrewPingwinDesktop/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: Sources/BrewPingwinDesktop
+        run: npm ci
+      - name: Typecheck frontend
+        working-directory: Sources/BrewPingwinDesktop
+        run: npx tsc
+      - name: Build frontend
+        # 同 windows job：`cargo test` 编译 lib 时会展开 tauri::generate_context!()，
+        # frontendDist=../dist 必须真实存在（dist/ 不入库）。
+        working-directory: Sources/BrewPingwinDesktop
+        run: npx vite build
+      - name: Rust tests (macOS target)
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast 2>&1 | tee /tmp/cargo.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            reason=$(grep -B 2 -A 10 -E 'panicked at|test result: FAILED|^error(\[|:)|failures:' /tmp/cargo.log \
+                     | grep -vE '^[[:space:]]*$' | head -16 | tr '\n' '~' | cut -c1-900)
+            echo "::error title=cargo test failed on macOS (exit $status)::${reason:-no matching error line captured}"
+            exit "$status"
+          fi
+      - name: Cargo check
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        run: cargo check --locked --all-targets
+      - name: Build macOS binary (release)
+        # 只验证「Mac 目标能真的编译出可执行文件」；.app/.dmg 打包与签名
+        # 属于发布流程（需要 Developer ID + 公证），不在 CI 里做。
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        run: cargo build --release --locked
+      - name: Assert binary architecture
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        run: |
+          BIN=target/release/brewping-desktop
+          test -f "$BIN" || { echo "::error::missing $BIN"; exit 1; }
+          file "$BIN"
+          lipo -info "$BIN" 2>/dev/null || true
+
   android:
     name: Android · unit tests + phone/Wear builds
     runs-on: ubuntu-latest
