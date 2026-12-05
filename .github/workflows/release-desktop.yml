@@ -1,0 +1,260 @@
+name: Release desktop (Tauri)
+
+# Tauri 桌面端的正式发布：产出「首次安装包 + updater 更新包 + 签名 + latest.json」。
+#
+# 设计要点（与 spec 对应）：
+# 1. 两个平台 job 各自产出**片段**（fragment.json），最后一个 job 汇总成一份
+#    latest.json —— 绝不让 macOS / Windows 各自上传完整 manifest 互相覆盖；
+# 2. Release 先建 **draft**，等 manifest 传完再 published。`releases/latest/` 只
+#    解析已发布（且非 prerelease）的 release，所以 draft 阶段 Stable 客户端看不到；
+# 3. 版本一致性在第一步就校验（tag ↔ tauri.conf.json ↔ Cargo.toml ↔ package.json）；
+# 4. 更新签名私钥只从 Secrets 注入，**不落盘到仓库、不写日志、不在 CI 生成**。
+#
+# ⚠️ 首次使用前请确认以下 Secrets 已配置（详见 docs/audits/BrewPing-Desktop-自动更新-实施报告.md）：
+#   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#   MACOS_CERTIFICATE / MACOS_CERT_PASSWORD / MACOS_CERT_NAME / TEAM_ID
+#   ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY（公证）
+#   WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD（可选：Windows 代码签名）
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（如 v0.2.0）；留空则用当前 ref"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22"
+  DESKTOP_DIR: Sources/BrewPingwinDesktop
+
+jobs:
+  guard:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Resolve tag
+        id: tag
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "发布 tag: $TAG"
+      - name: Check versions
+        run: node Scripts/check-desktop-version.mjs "${{ steps.tag.outputs.tag }}"
+
+  draft:
+    name: Create draft release
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create draft (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，复用"
+          else
+            gh release create "$TAG" --draft --title "BrewPing Desktop $TAG" \
+              --notes "Tauri 桌面端 $TAG（资产由 CI 逐步上传，manifest 就绪后才发布）"
+          fi
+
+  macos:
+    name: macOS · build + sign + notarize + updater package
+    needs: [guard, draft]
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.DESKTOP_DIR }}/package-lock.json
+      - name: Install frontend deps
+        working-directory: ${{ env.DESKTOP_DIR }}
+        run: npm ci
+      - name: Import signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: brewping-ci
+        run: |
+          CERT_PATH="$RUNNER_TEMP/brewping-cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/brewping-signing.keychain-db"
+          echo -n "$MACOS_CERTIFICATE" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+      - name: Build, sign, notarize, bundle updater artifacts
+        working-directory: ${{ env.DESKTOP_DIR }}
+        env:
+          # 更新签名私钥：只经 env 传入，Tauri 用它给 .app.tar.gz 生成 .sig
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # 代码签名 / 公证（与 release-mac.yml 同一套证书与 ASC 密钥）
+          APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CERT_NAME }}
+          APPLE_API_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          # 公证用 API Key 需要落成文件（Tauri 读路径）
+          printf '%s' "${{ secrets.ASC_PRIVATE_KEY }}" > "$RUNNER_TEMP/AuthKey.p8"
+          # release 配置叠加：bundle.createUpdaterArtifacts = true
+          npx tauri build --config src-tauri/tauri.release.conf.json
+      - name: Emit updater fragment
+        working-directory: ${{ env.DESKTOP_DIR }}
+        run: |
+          set -e
+          TARBALL=$(ls src-tauri/target/release/bundle/macos/*.app.tar.gz | head -1)
+          SIG="$TARBALL.sig"
+          test -f "$SIG" || { echo "::error::缺少 .sig —— TAURI_SIGNING_PRIVATE_KEY 未配置？"; exit 1; }
+          node ../../Scripts/updater-manifest.mjs fragment \
+            --target darwin-aarch64 \
+            --artifact "$TARBALL" --sig "$SIG" \
+            --tag "${{ needs.guard.outputs.tag }}" \
+            --out "$RUNNER_TEMP/fragments/darwin.json"
+      - name: Upload assets to draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          D="${{ env.DESKTOP_DIR }}/src-tauri/target/release/bundle"
+          gh release upload "$TAG" \
+            "$D"/dmg/*.dmg \
+            "$D"/macos/*.app.tar.gz \
+            "$D"/macos/*.app.tar.gz.sig \
+            --clobber
+      - uses: actions/upload-artifact@v7
+        with:
+          name: updater-fragment-darwin
+          path: ${{ runner.temp }}/fragments/darwin.json
+
+  windows:
+    name: Windows · build NSIS + updater package
+    needs: [guard, draft]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.DESKTOP_DIR }}/package-lock.json
+      - name: Install frontend deps
+        working-directory: ${{ env.DESKTOP_DIR }}
+        run: npm ci
+      - name: Build (NSIS + updater artifacts)
+        working-directory: ${{ env.DESKTOP_DIR }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # 可选：Authenticode（未配置时 Tauri 会产出未签名安装包并在日志里告警）
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: npx tauri build --config src-tauri/tauri.release.conf.json
+      - name: Emit updater fragment
+        working-directory: ${{ env.DESKTOP_DIR }}
+        shell: bash
+        run: |
+          set -e
+          SETUP=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe | head -1)
+          SIG="$SETUP.sig"
+          test -f "$SIG" || { echo "::error::缺少 .sig —— TAURI_SIGNING_PRIVATE_KEY 未配置？"; exit 1; }
+          node ../../Scripts/updater-manifest.mjs fragment \
+            --target windows-x86_64 \
+            --artifact "$SETUP" --sig "$SIG" \
+            --tag "${{ needs.guard.outputs.tag }}" \
+            --out "$RUNNER_TEMP/fragments/windows.json"
+      - name: Upload assets to draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        shell: bash
+        run: |
+          gh release upload "$TAG" \
+            "${{ env.DESKTOP_DIR }}"/src-tauri/target/release/bundle/nsis/*-setup.exe \
+            "${{ env.DESKTOP_DIR }}"/src-tauri/target/release/bundle/nsis/*-setup.exe.sig \
+            --clobber
+      - uses: actions/upload-artifact@v7
+        with:
+          name: updater-fragment-windows
+          path: ${{ runner.temp }}/fragments/windows.json
+
+  manifest:
+    name: Merge manifest + publish
+    needs: [guard, draft, macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          path: fragments
+      - name: Merge latest.json
+        run: |
+          node Scripts/updater-manifest.mjs merge \
+            --dir fragments \
+            --version "${{ needs.guard.outputs.version }}" \
+            --out dist/latest.json
+          cat dist/latest.json
+      - name: Assert both platforms present
+        run: |
+          node -e '
+            const m = require("./dist/latest.json");
+            const keys = Object.keys(m.platforms);
+            for (const k of ["darwin-aarch64", "windows-x86_64"]) {
+              if (!keys.includes(k)) { console.error("manifest 缺少平台: " + k); process.exit(1); }
+            }
+            if (!m.version) { console.error("manifest 缺少 version"); process.exit(1); }
+            console.log("manifest ok:", keys.join(", "));
+          '
+      - name: Upload manifest + publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/latest.json --clobber
+          # 只有到这里（两个平台资产 + 完整 manifest 都在）才让 Stable 客户端看见
+          gh release edit "$TAG" --draft=false

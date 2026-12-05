@@ -136,6 +136,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: Sources/BrewPingwinDesktop
         run: npm ci
+      - name: Version consistency (desktop)
+        # 四处版本必须一致：tauri.conf.json / Cargo.toml / package.json（tag 在发布流程里查）
+        run: node Scripts/check-desktop-version.mjs
       - name: Typecheck frontend
         working-directory: Sources/BrewPingwinDesktop
         run: npx tsc
