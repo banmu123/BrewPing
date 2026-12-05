@@ -11,6 +11,7 @@ interface Props {
   onDownload: () => void | Promise<void>;
   onInstall: () => void | Promise<void>;
   onDismiss: (version: string) => void | Promise<void>;
+  onReset: () => void | Promise<void>;
   onRelaunch: () => void | Promise<void>;
 }
 
@@ -28,6 +29,7 @@ export function UpdateBanner({
   onDownload,
   onInstall,
   onDismiss,
+  onReset,
   onRelaunch,
 }: Props) {
   const { t } = useI18n();
@@ -77,8 +79,18 @@ export function UpdateBanner({
             {t("update.downloaded", { version })}
           </span>
           <Button
+            variant="ghost"
             size="sm"
-            className="ml-auto h-6 px-2.5 text-[10px]"
+            className="ml-auto h-6 px-2 text-[10px]"
+            disabled={installRequested}
+            onClick={() => void onReset()}
+            title={t("update.notNowHint")}
+          >
+            {t("update.notNow")}
+          </Button>
+          <Button
+            size="sm"
+            className="h-6 px-2.5 text-[10px]"
             disabled={installRequested}
             onClick={() => {
               setInstallRequested(true);

@@ -6,6 +6,7 @@ import {
   getUpdateState,
   installUpdate,
   onUpdateState,
+  resetUpdate,
   relaunchApp,
   type UpdateSnapshot,
 } from "../api/update";
@@ -50,6 +51,9 @@ export function useUpdate() {
   const dismiss = useCallback(async (version: string) => {
     setSnapshot(await dismissUpdate(version));
   }, []);
+  const reset = useCallback(async () => {
+    setSnapshot(await resetUpdate());
+  }, []);
 
   return {
     snapshot,
@@ -57,6 +61,7 @@ export function useUpdate() {
     download,
     install,
     dismiss,
+    reset,
     relaunch: relaunchApp,
     busy:
       snapshot?.phase === "checking" ||

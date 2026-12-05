@@ -1147,6 +1147,7 @@ export default function App() {
           onDownload={update.download}
           onInstall={update.install}
           onDismiss={update.dismiss}
+          onReset={update.reset}
           onRelaunch={update.relaunch}
         />
 

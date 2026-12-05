@@ -99,6 +99,16 @@ export async function installUpdate(): Promise<UpdateSnapshot> {
   return invoke<UpdateSnapshot>("install_update");
 }
 
+/**
+ * 明确放弃当前更新（清 pending 与已下载字节）。
+ *
+ * 这是「下载完成后想重新检查」的唯一合法出口之一 —— 后端在 `downloaded`
+ * 状态下会冻结检查，避免把待安装的更新冲掉。
+ */
+export async function resetUpdate(): Promise<UpdateSnapshot> {
+  return invoke<UpdateSnapshot>("reset_update");
+}
+
 /** 「稍后提醒」：记住该版本，更高版本仍会提醒。 */
 export async function dismissUpdate(version: string): Promise<UpdateSnapshot> {
   return invoke<UpdateSnapshot>("dismiss_update", { version });
