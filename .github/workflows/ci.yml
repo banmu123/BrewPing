@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      # 第二轮修复分支：每次 push 自动跑六个 job，
+      # 否则 Windows 的 socket / NSIS+MSI 测试只有 YAML 没有真实执行。
+      - fix/tauri-release-win-socket
   pull_request:
     branches: [main]
   workflow_dispatch:
