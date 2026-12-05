@@ -71,7 +71,12 @@ jobs:
   windows:
     name: Windows desktop · Rust tests + typecheck
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # 测试构建隔离：不碰 runner 用户的 ~/.brewping（正式数据目录）与默认 8787。
+      # 仅使用 job 级可用的 github 上下文（runner 上下文在这里不可用）。
+      BREWPING_HOME: ${{ github.workspace }}/brewping-ci-home
+      BREWPING_PORT: "18788"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -116,6 +121,34 @@ jobs:
             echo "::error title=cargo test failed (exit $status)::${reason:-no matching error line captured}"
             exit "$status"
           fi
+
+      - name: Cargo check (all targets)
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        shell: bash
+        run: cargo check --locked --all-targets
+      - name: Cargo release build
+        working-directory: Sources/BrewPingwinDesktop/src-tauri
+        shell: bash
+        run: cargo build --release --locked
+      - name: Tauri test bundle (Windows, no signing secrets)
+        # 只叠加平台配置，**不**叠加 tauri.release.conf.json：
+        # 不生成 updater 签名资产、不需要 TAURI_SIGNING_PRIVATE_KEY；
+        # 目的仅是证明 NSIS / MSI 能解析并打包（正式签名/公证另有权衡）。
+        working-directory: Sources/BrewPingwinDesktop
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+        run: |
+          set -euo pipefail
+          npx tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi
+          BUNDLE=src-tauri/target/release/bundle
+          echo "---- NSIS ----"; ls -lh "$BUNDLE"/nsis/*-setup.exe
+          echo "---- MSI ----";  ls -lh "$BUNDLE"/msi/*.msi
+          if ls "$BUNDLE"/nsis/*.sig "$BUNDLE"/msi/*.sig >/dev/null 2>&1; then
+            echo "::error::测试构建不应产出 updater 签名资产"; exit 1
+          fi
+          echo "✓ Windows 测试安装包已构建（无正式签名/更新资产）"
+
 
   macos-tauri:
     name: macOS desktop (Tauri) · Rust tests + build
@@ -294,6 +327,14 @@ jobs:
       - name: Workflow injection check
         # run: 块里出现 ${{ … }} 即有命令注入风险（发布流程会碰到签名私钥）
         run: node Scripts/check-workflow-injection.mjs
+      - name: Manifest aggregation self-test
+        # 模拟 download-artifact 的平铺与子目录两种结构、缺平台/重复片段/URL 错 tag
+        run: node Scripts/updater-manifest.mjs --self-test
+      - name: Release tag resolution tests
+        # workflow_dispatch 从分支启动、输入更早 tag 时必须以输入为准
+        run: node --test Scripts/tests/*.test.mjs
+      - name: Stable update channel isolation
+        run: node Scripts/check-update-channel.mjs
       - name: LICENSE is present
         run: |
           test -f LICENSE || { echo "::error::LICENSE file is missing"; exit 1; }
