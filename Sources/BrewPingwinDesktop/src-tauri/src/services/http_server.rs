@@ -412,15 +412,15 @@ async fn handle_not_found(method: axum::http::Method, uri: axum::http::Uri) -> R
     )
 }
 
-/// 绑定监听 socket，显式打开 `SO_REUSEADDR`。
+/// 绑定监听 socket —— **平台语义刻意不同**。
 ///
-/// 为什么不能直接用 `TcpListener::bind`：
-/// - 更新安装失败后要把服务**原端口**拉回来（`lifecycle::start_services`），
-///   而上一轮连接会留下 TIME_WAIT，默认 bind 会失败 → 端口漂到 +1 →
-///   手机端记住的 `ip:port` 失效（CI 上就是这样暴露的）；
-/// - `SO_REUSEADDR` 只放宽 TIME_WAIT 复用，**不会**让两个进程同时监听同一端口
-///   （那是 `SO_REUSEPORT` 的语义，这里刻意不用：端口被别人占着时必须回落到 +1
-///   而不是"共享"）。
+/// - Unix（macOS / Linux）：打开 `SO_REUSEADDR`。上一轮连接留下的 TIME_WAIT
+///   不能挡住「原端口」恢复（否则手机端记住的 `ip:port` 失效）。
+/// - Windows：**绝不**设置 `SO_REUSEADDR`。Winsock 的 `SO_REUSEADDR` 允许第二个
+///   socket 强制抢占已占用端口、连接分发不确定（与 BSD 语义不同）。改用
+///   `SO_EXCLUSIVEADDRUSE` 保证端口独占；TIME_WAIT 用「等任务退出 + 有限重试」解决。
+/// - 任何平台都不用 `SO_REUSEPORT`：端口真被别的监听进程占用时应当明确回落，
+///   而不是悄悄共享流量。
 fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = if addr.is_ipv4() {
@@ -429,25 +429,88 @@ fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
         Domain::IPV6
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
+
+    #[cfg(windows)]
+    {
+        // 显式关掉 reuse（默认就是关的，写出来防止将来有人"统一"打开）
+        socket.set_reuse_address(false)?;
+        set_exclusive_address_use(&socket)?;
+    }
+    #[cfg(not(windows))]
+    {
+        socket.set_reuse_address(true)?;
+    }
+
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
     socket.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// Start the HTTP server on the given port (with fallback).
+/// Windows 专属：`SO_EXCLUSIVEADDRUSE`（= -5），必须在 bind **之前**设置。
+///
+/// 用原生 `setsockopt` 而不是引入 `windows-sys` 依赖：socket2 0.5.x 没有暴露
+/// 这个选项。`SOCKET` 在 Win64 上是 `UINT_PTR`（usize）。
+#[cfg(windows)]
+fn set_exclusive_address_use(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    const SOL_SOCKET: i32 = 0xffff;
+    // Winsock2.h: #define SO_EXCLUSIVEADDRUSE ((int)(~((int)(SO_REUSEADDR)))) == -5
+    const SO_EXCLUSIVEADDRUSE: i32 = -5;
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    let enabled: i32 = 1;
+    let rc = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            &enabled as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Start the HTTP server on the given port (with fallback to +1..+3).
 pub async fn start_server(
     state: AppState,
     preferred_port: u16,
     lan_ip: Option<&str>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
-    let ports_to_try: Vec<u16> = vec![
-        preferred_port,
-        preferred_port + 1,
-        preferred_port + 2,
-        preferred_port + 3,
-    ];
+    start_server_with_fallback(state, preferred_port, lan_ip, true).await
+}
+
+/// 只绑首选端口（**无回落**）：用于「安装失败恢复」，手机端记住的就是这个端口。
+pub async fn start_server_strict(
+    state: AppState,
+    preferred_port: u16,
+    lan_ip: Option<&str>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    start_server_with_fallback(state, preferred_port, lan_ip, false).await
+}
+
+async fn start_server_with_fallback(
+    state: AppState,
+    preferred_port: u16,
+    lan_ip: Option<&str>,
+    allow_fallback: bool,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let ports_to_try: Vec<u16> = if allow_fallback {
+        vec![
+            preferred_port,
+            preferred_port + 1,
+            preferred_port + 2,
+            preferred_port + 3,
+        ]
+    } else {
+        vec![preferred_port]
+    };
 
     for port in &ports_to_try {
         let addr: SocketAddr = format!("0.0.0.0:{}", port).parse().unwrap();
@@ -1440,6 +1503,109 @@ mod tests {
             true,
             "监听 socket 必须开启 SO_REUSEADDR，否则 TIME_WAIT 会挡住原端口恢复"
         );
+    }
+
+    // TC-HS-01  第二个 listener 不得共享当前监听地址（真 bind，不只看 socket option）
+    //
+    // Unix 的 SO_REUSEADDR 只放开 TIME_WAIT 复用，不会让两个活着的 listener
+    // 抢同一个端口；Windows 的 SO_EXCLUSIVEADDRUSE 更严格。两端都必须成立。
+    #[tokio::test]
+    async fn second_listener_cannot_share_port() {
+        let port = next_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let first = bind_listener(addr).expect("first bind");
+        assert!(
+            bind_listener(addr).is_err(),
+            "第二个 listener 不得共享同一监听地址"
+        );
+        drop(first);
+        // 原 listener 释放后应能重新绑定（同端口）
+        let again = bind_listener(addr).expect("释放后同端口重绑");
+        drop(again);
+    }
+
+    // ─── Windows 专属：独占语义 / 恢复 / 回落 ────────────────────────────────
+    // 这些测试只在 Windows 编译运行（CI 的 windows job 会跑；本机 macOS 无法验证）。
+
+    // TC-HS-W01  Windows：第二个 listener 不能抢占已占用端口
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exclusive_blocks_second_listener() {
+        let port = next_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let first = bind_listener(addr).expect("first bind");
+        // 即使对方也试图"独占"，也不能挤掉第一个监听者
+        assert!(
+            bind_listener(addr).is_err(),
+            "Windows 的 SO_EXCLUSIVEADDRUSE 必须阻止第二个监听者"
+        );
+        drop(first);
+    }
+
+    // TC-HS-W02  Windows：正常停止 → 重启后仍在原端口
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_restart_keeps_same_port() {
+        let port = next_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let first = bind_listener(addr).expect("first bind");
+        drop(first);
+        let restarted = bind_listener(addr).expect("重启绑定");
+        assert_eq!(
+            restarted.local_addr().unwrap().port(),
+            port,
+            "Windows 恢复必须使用原端口"
+        );
+    }
+
+    // TC-HS-W03  Windows：外部进程真占用端口时，回落策略仍生效
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_fallback_when_port_really_taken() {
+        let port = next_port();
+        let holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("external holder");
+        let (bound, handle) = start_server(test_state(), port, None)
+            .await
+            .expect("fallback 应成功");
+        assert_ne!(bound, port, "端口被真实监听占用时必须回落到备用端口");
+        handle.abort();
+        let _ = holder;
+    }
+
+    // TC-HS-W04  Windows：对端进入 TIME_WAIT 时，有限重试后恢复原端口
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timewait_recovery_prefers_original_port() {
+        let port = next_port();
+        let (initial, handle) = start_server(test_state(), port, None)
+            .await
+            .expect("初始启动");
+        assert_eq!(initial, port);
+        {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(
+                    b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf); // 服务端主动关闭 → 本端 TIME_WAIT
+        }
+        handle.abort();
+        let _ = handle.await; // 等 listener 真正 drop
+
+        let mut recovered = None;
+        for _ in 0..20 {
+            if let Ok(pair) = start_server_strict(test_state(), port, None).await {
+                recovered = Some(pair);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let (bound, h) = recovered.expect("5s 内应恢复原端口");
+        assert_eq!(bound, port, "TIME_WAIT 不得导致端口漂移");
+        h.abort();
     }
 
     fn next_port() -> u16 {

@@ -73,9 +73,47 @@ pub async fn start_services(handles: &ServiceHandles) -> Result<(), String> {
         None
     };
 
-    let (bound, server) =
+    // 恢复路径（此前跑过、被显式停掉）必须优先用**原端口**：手机端记住的就是它。
+    // 先严格重试有限次数（Windows 独占模式下 TIME_WAIT 需要一点时间释放），
+    // 只有在原端口确实恢复不了（多半被别的真实监听进程占用）时才回落，并且
+    // **显式告警** —— 绝不静默产生手机端不知道的新端口。
+    let restoring = *handles
+        .runtime_state
+        .read()
+        .expect("runtime state poisoned")
+        == crate::RuntimeState::Offline;
+    let (bound, server) = if restoring {
+        let mut attempt = 0u32;
+        loop {
+            match crate::services::http_server::start_server_strict(
+                handles.state.clone(),
+                port,
+                lan_for_http,
+            )
+            .await
+            {
+                Ok(pair) => break pair,
+                Err(_) if attempt < 20 => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                Err(_) => {
+                    log::warn!(
+                        "[lifecycle] 原端口 {port} 在 5s 内无法恢复（可能被其他真实监听进程占用）；回落到备用端口。手机端需要重新获取地址！"
+                    );
+                    break crate::services::http_server::start_server(
+                        handles.state.clone(),
+                        port,
+                        lan_for_http,
+                    )
+                    .await?;
+                }
+            }
+        }
+    } else {
         crate::services::http_server::start_server(handles.state.clone(), port, lan_for_http)
-            .await?;
+            .await?
+    };
     {
         let mut p = handles.http_port.write().await;
         *p = bound;
