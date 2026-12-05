@@ -73,14 +73,11 @@ jobs:
           set -euo pipefail
           node Scripts/resolve-release-tag.mjs
           TAG=$(grep '^tag=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)
-          # tag 必须真实存在于远程；取 peeled commit SHA（annotated tag 也能对上）
-          SHA=$(git ls-remote --exit-code --tags origin "refs/tags/$TAG^{}" | awk '{print $1}' | head -1)
-          if [ -z "$SHA" ]; then
-            echo "::error::远程不存在 tag $TAG；请先 git tag $TAG && git push origin $TAG"
-            exit 1
-          fi
-          echo "目标 tag: $TAG / commit SHA: $SHA"
-          printf 'sha=%s\n' "$SHA" >> "$GITHUB_OUTPUT"
+          # 同时查询直接 ref（lightweight）与 peeled ref（annotated）。
+          # 解析交给共享纯函数：annotated 优先 peeled commit，lightweight 用直接 SHA；
+          # 不存在/为空/混入别 tag/同 ref 多 SHA 一律失败，绝不回退到分支 HEAD。
+          REFS=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          TAG="$TAG" TAG_REFS="$REFS" node Scripts/resolve-tag-sha.mjs
       - name: Checkout TARGET tag (not the dispatch ref)
         uses: actions/checkout@v7
         with:

@@ -62,3 +62,43 @@ test("版本号从 tag 正确剥离", () => {
     "10.20.30",
   );
 });
+
+import { resolveTagSha } from "../lib/release-tag.mjs";
+
+const A = "a".repeat(40); // annotated tag 对象
+const C = "c".repeat(40); // peeled / lightweight commit
+const OTHER = "d".repeat(40);
+
+test("annotated tag：tag object + peeled commit → 选 peeled commit", () => {
+  const out = `${A}\trefs/tags/desktop-v0.2.0\n${C}\trefs/tags/desktop-v0.2.0^{}\n`;
+  assert.equal(resolveTagSha(out, "desktop-v0.2.0"), C);
+});
+
+test("lightweight tag：只有直接 ref → 选直接 SHA", () => {
+  const out = `${C}\trefs/tags/desktop-v0.2.0\n`;
+  assert.equal(resolveTagSha(out, "desktop-v0.2.0"), C);
+});
+
+test("目标 tag 不存在 → 拒绝", () => {
+  const out = `${OTHER}\trefs/tags/desktop-v0.9.9\n`;
+  assert.throws(() => resolveTagSha(out, "desktop-v0.2.0"), /远程不存在 tag/);
+});
+
+test("输出为空 → 拒绝", () => {
+  assert.throws(() => resolveTagSha("", "desktop-v0.2.0"), /远程不存在 tag/);
+});
+
+test("非目标 tag 的 ref 不被误选", () => {
+  const out = `${OTHER}\trefs/tags/desktop-v0.1.0\n${OTHER}\trefs/tags/desktop-v0.1.0^{}\n`;
+  assert.throws(() => resolveTagSha(out, "desktop-v0.2.0"), /远程不存在 tag/);
+});
+
+test("同一 ref 多条不同 SHA → 明确报错，不随机选", () => {
+  const out = `${C}\trefs/tags/desktop-v0.2.0\n${OTHER}\trefs/tags/desktop-v0.2.0\n`;
+  assert.throws(() => resolveTagSha(out, "desktop-v0.2.0"), /多个不同 SHA/);
+});
+
+test("SHA 格式非法 → 拒绝", () => {
+  const out = `not-a-sha\trefs/tags/desktop-v0.2.0\n`;
+  assert.throws(() => resolveTagSha(out, "desktop-v0.2.0"), /远程不存在 tag/);
+});
