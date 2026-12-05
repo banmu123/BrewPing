@@ -60,6 +60,38 @@ function runBlocks(text) {
   return blocks;
 }
 
+/**
+ * 第二类错误：**job 级 `env:` 里用了该层不可用的上下文**。
+ *
+ * `runner` / `secrets` / `steps` / `job` 只在 step 里可用；写进 job 级 env，
+ * GitHub 会报 `Invalid workflow file … Unrecognized named-value` —— 而且整个
+ * workflow **一行都不跑**（jobs = 0），排查成本极高（本次真踩过）。
+ */
+function jobLevelEnvViolations(text) {
+  const lines = text.split("\n");
+  const out = [];
+  let inJobs = false;
+  let inJob = false;
+  let inJobEnv = false;
+  const bad = /\$\{\{\s*(runner|secrets|steps|job)\./;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^jobs:\s*$/.test(line)) { inJobs = true; continue; }
+    if (!inJobs) continue;
+    if (/^[a-zA-Z_]/.test(line)) { inJob = false; inJobEnv = false; continue; } // 离开 jobs
+    if (/^  [A-Za-z0-9_-]+:\s*$/.test(line)) { inJob = true; inJobEnv = false; continue; }
+    if (!inJob) continue;
+    if (/^    env:\s*$/.test(line)) { inJobEnv = true; continue; }
+    if (inJobEnv) {
+      const indent = line.length - line.trimStart().length;
+      if (line.trim() === "" || line.trim().startsWith("#")) continue;
+      if (indent <= 4) { inJobEnv = false; continue; }
+      if (bad.test(line)) out.push({ line: i + 1, text: line.trim() });
+    }
+  }
+  return out;
+}
+
 let failed = false;
 for (const file of files) {
   const text = readFileSync(file, "utf8");
@@ -78,7 +110,15 @@ for (const file of files) {
       );
     }
   }
-  if (!fileFailed) console.log(`✓ ${file}：run 块无表达式插值`);
+  const ctxViolations = jobLevelEnvViolations(text);
+  for (const v of ctxViolations) {
+    failed = true;
+    fileFailed = true;
+    console.error(
+      `${file}:${v.line}: job 级 env 用了该层不可用的上下文（整个 workflow 会判 Invalid）：${v.text}`,
+    );
+  }
+  if (!fileFailed) console.log(`✓ ${file}：run 块无表达式插值，job 级 env 无非法上下文`);
 }
 
 if (failed) {

@@ -124,7 +124,11 @@ jobs:
     env:
       # 测试隔离：数据目录与端口都不碰默认值（默认是用户真实 ~/.brewping + 8787）。
       # 单元测试本身用临时目录，这里再兜一层，防止将来新增的集成用例误写真实数据。
-      BREWPING_HOME: ${{ runner.temp }}/brewping-ci-home
+      #
+      # 🚨 这里**不能**用 `${{ runner.temp }}`：`runner` 上下文在 job 级 env 里不可用
+      # （GitHub 会直接判 "Invalid workflow file: Unrecognized named-value: 'runner'"
+      # 并让整个 workflow 一行都不跑）。只能用 job 级可用的 `github` 上下文。
+      BREWPING_HOME: ${{ github.workspace }}/../brewping-ci-home
       BREWPING_PORT: "18787"
     steps:
       - uses: actions/checkout@v7
