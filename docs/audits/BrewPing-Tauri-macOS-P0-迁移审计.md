@@ -268,3 +268,20 @@ BREWPING_HOME=/tmp/bp-p0-run BREWPING_PORT=18787 \
 1. **OpenCode 交互式 PTY 阻塞项未解决**（本轮明确不做），Tauri macOS 版功能仍不等价于 SwiftUI 版；
 2. Windows 真实构建 / 更新器生命周期未验证；
 3. 正式签名、公证、更新公钥与 Secrets 均未就绪 → **不具备正式 Release 条件**（配置已就绪，凭据未就绪）。
+
+---
+
+# Review 第二轮修复附录（`fix/tauri-release-win-socket`，基线 `9e4ca2e`）
+
+| 审核项 | 状态 | 落点 |
+|---|---|---|
+| Manifest 汇总目录结构 | ✅ 已修 | workflow `download-artifact` 加 `pattern: updater-fragment-*` + `merge-multiple: true`；`updater-manifest.mjs` 递归扫描 + 重复片段检测 + 双平台必需 + URL/signature/tag 校验；`--self-test` 覆盖平铺/子目录/缺平台/重复/错 tag 五种场景 |
+| Windows socket 独占 | ✅ 代码完成（CI 待跑） | `bind_listener` 平台化：Unix 保留 SO_REUSEADDR；Windows 用原生 `setsockopt(SO_EXCLUSIVEADDRUSE)`（bind 前设置，禁用 SO_REUSEADDR，无 SO_REUSEPORT）；Windows 专属测试 4 例 |
+| 恢复端口优先原端口 | ✅ 已修 | `start_server_strict` 只绑首选端口；恢复时 20×250ms 有限重试；确实被占用才回落且 `log::warn` 显式告警；`abort()` 后等待任务真正结束 |
+| Stable 更新渠道隔离 | ✅ 配置层完成 | `release-desktop.yml` 显式 `--latest=true --prerelease=false` + 发布后校验 `/releases/latest` 指向 desktop-v* 且含 latest.json；`release-mac.yml` 的 SwiftUI 发布 `make_latest: false`；`Scripts/check-update-channel.mjs` 静态门禁 |
+| workflow_dispatch tag 上下文 | ✅ 已修 | guard 用共享纯逻辑 `resolveReleaseTag` 解析（6 例单测含「从分支启动输入更早 tag」），远程取 peeled commit SHA，再 checkout 目标 tag 并断言 `git rev-parse HEAD == SHA`，版本检查基于目标 tag 源码 |
+| Windows 安装包验证 | ⚠️ CI 已加、本机未跑 | windows job 加 `cargo check/build --release` + `tauri build --config tauri.windows.conf.json`（不叠加 release，不产签名资产），Job 级 `BREWPING_HOME`/`BREWPING_PORT` 隔离；六个既有 job 全部保留 |
+
+测试：本地 macOS `cargo test` **391 passed / 0 failed**；Manifest 自测 5 场景全过；tag 解析单测 6/6；Windows FFI 函数单独交叉编译到 `x86_64-pc-windows-msvc` 通过（完整 Windows 构建需 Windows runner，本机因 ring 的 Windows SDK 头文件缺失无法完成）。
+
+**没有解决/未验证**：OpenCode 交互式 PTY 仍是迁移阻塞项；Windows 真机与 Windows CI 新步骤尚未运行（本分支按要求不推送）；正式公钥、Secrets、Apple 公证仍缺失，不具备正式 Release 条件。

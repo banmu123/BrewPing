@@ -347,3 +347,48 @@ Variables：无（版本从 `github.ref_name` 推导，并与三份文件比对�
 2. 用 desktop-v0.2.0 发第一个"必须手动安装"的正式版，再验证第二个版本的应用内更新（macOS + Windows 各一台真机）；
 3. 单独排期 OpenCode PTY（`portable-pty` spike 先行）；
 4. 后续再评估 Agent Dock / 全局快捷键等（本轮不做）。
+
+---
+
+# Review 第二轮：发布与渠道安全（`fix/tauri-release-win-socket`）
+
+## 1. Manifest 汇总是否真实跑通
+
+✅ **脚本链路已真实跑通**：`node Scripts/updater-manifest.mjs --self-test` 覆盖并全部通过：
+- `fragments/{darwin,windows}.json`（`merge-multiple: true` 平铺）→ 成功生成 latest.json；
+- `fragments/updater-fragment-{darwin,windows}/*.json`（download-artifact 默认子目录）→ 同样成功；
+- 缺 Windows 片段 → 拒绝；同一 target 两份 → 拒绝；URL 指向别的 tag → 拒绝。
+
+workflow 侧已改为 `pattern: updater-fragment-*`、`merge-multiple: true`，merge 时传 `--tag "$TAG"`；`gh release upload latest.json` 成功后才 `gh release edit --draft=false --prerelease=false --latest=true`。**真实 GitHub Artifact 下载尚未跑过**（本分支不推送、不创建 Release）。
+
+## 2. Windows 端口独占与恢复
+
+- Unix：保留 `SO_REUSEADDR`（TIME_WAIT 恢复语义），新增真实 bind 测试：第一个 listener 活着时第二个绑定必须失败，释放后可同端口重绑（TC-HS-01）；
+- Windows：`bind_listener` 禁用 `SO_REUSEADDR`，bind 前调用原生 `setsockopt(SOL_SOCKET, SO_EXCLUSIVEADDRUSE=-5)`；不引入 `SO_REUSEPORT`；
+- 恢复：`start_server_strict` 只绑原端口，20×250ms 有限重试；被别的真实监听占用才回落且显式告警；`abort()` 后等任务结束（上一轮已修）；
+- 新增 Windows 专属测试（CI Windows job 运行）：TC-HS-W01 第二 listener 不能抢占、W02 停止重启同端口、W03 外部占用回落、W04 TIME_WAIT 有限重试恢复原端口。
+
+**本机 macOS 实测**：391 单测全绿；Windows FFI 函数已单独交叉编译到 `x86_64-pc-windows-msvc` 通过。**Windows 真实 socket 行为未在本机执行**（无 Windows runner；完整交叉编译被 ring 的 Windows SDK 头文件阻断）。
+
+## 3. Tauri / SwiftUI 更新渠道是否彻底隔离
+
+配置层已隔离：Tauri 发布显式 `--latest=true` + 发布后校验 `releases/latest` 必须是 `desktop-v*` 且含 `latest.json`；SwiftUI 发布加 `make_latest: false`；`Scripts/check-update-channel.mjs` 对三条工作流 + updater 配置 + manifest 工具做静态门禁（已通过）。
+
+**边界**：这是「Latest 指针归属策略」，不是物理隔离——`/releases/latest` 仍全仓库共享。真实隔离效果只有在第一次 Tauri 正式发布后、由 CI 的 `Verify Stable update channel` 步骤在真实 GitHub 上验证；历史 `v1.0.0` 等 Release 资产和下载链接未改动。
+
+## 4. Windows Tauri 安装包是否实际构建成功
+
+❌ **本机未构建**（macOS 环境且无 Windows SDK）。CI windows job 已加入：`cargo check --all-targets`、`cargo build --release`、以及 `npx tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis,msi`（不叠加 release overlay、无签名私钥、不产 `.sig`），并断言 NSIS/MSI 产物存在、无 updater 签名资产；job 级 `BREWPING_HOME`/`BREWPING_PORT` 隔离。需在 Windows runner 上实跑确认。
+
+## 5. 仍存在的阻塞项
+
+- `plugins.updater.pubkey` **仍为空**、正式 Secrets 与 Apple 公证未配置 → 当前客户端仍是 `unsupported`，**不具备正式 Release 条件**；
+- GitHub Latest 指针的隔离策略尚未在真实 Release 上验证；
+- Windows 真实 socket 测试与安装包构建尚未运行；
+- **OpenCode 交互式 PTY 仍是独立迁移阻塞项**（本轮未处理，未宣称解决）。
+
+## 6. 下一阶段建议
+
+1. 在 Windows runner 上实跑新增的 Windows job（含 NSIS/MSI 打包与 4 个 socket 测试）；
+2. 维护者生成并安全备份更新密钥、配置 Secrets 后，用 `workflow_dispatch` 指向 `desktop-v0.2.0` 做一次 dry-run，验证 manifest 汇总与 Latest 指针归属（不正式发布）；
+3. 再单独排期 OpenCode PTY spike；Agent Dock 等仍不在本阶段范围。
