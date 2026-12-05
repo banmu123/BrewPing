@@ -207,7 +207,7 @@ Variables：无（版本从 `github.ref_name` 推导，并与三份文件比对�
    - 顺序很重要：**第一个带公钥的版本必须手动安装**（旧版本没有公钥/更新器，收不到任何更新）。
 4. **Windows 未实机验证**：本机是 macOS；NSIS 更新器生命周期（`app.exit(0)` 后安装器接管）只能靠 CI + 真机确认。
 5. **macOS 安装路径**：若 `.app` 不在可写位置（`/Applications` 权限、或从 DMG 直接运行），替换会失败；需要真机验证并在文档里提示用户「拖进 Applications 再更新」。
-6. **CI/发布流程未跑过**：`release-desktop.yml` 是静态编写的，未在真实 runner 上执行过（未推送远程）。首次使用建议先 `workflow_dispatch` 跑一次 dry-run（可临时跳过 undraft）。
+6. **CI/发布流程未跑过**：`release-desktop.yml` 是静态编写的，未在真实 runner 上执行过。⚠️ 这条下的旧措辞「workflow_dispatch dry-run」已作废，以文末《发布验证入口区分》为准。
 7. **`/api/protocol/state` 等上一阶段遗留项**与本更新无关，见 P0 迁移审计。
 
 ## 10. 与 SwiftUI 旧客户端的关系（迁移边界）
@@ -343,7 +343,7 @@ Variables：无（版本从 `github.ref_name` 推导，并与三份文件比对�
 
 ## R13. 下一阶段建议
 
-1. 填 `pubkey` + 配 Secrets，先 `workflow_dispatch` 跑一次 dry-run（可临时跳过 `undraft`），拿到真实 `latest.json`；
+1. 填 `pubkey` + 配 Secrets，在**测试环境**验证 manifest 汇总逻辑（本地 `--self-test`），再做一次真实但受控的 Tauri 发布（见文末《发布验证入口区分》）；
 2. 用 desktop-v0.2.0 发第一个"必须手动安装"的正式版，再验证第二个版本的应用内更新（macOS + Windows 各一台真机）；
 3. 单独排期 OpenCode PTY（`portable-pty` spike 先行）；
 4. 后续再评估 Agent Dock / 全局快捷键等（本轮不做）。
@@ -390,5 +390,53 @@ workflow 侧已改为 `pattern: updater-fragment-*`、`merge-multiple: true`，m
 ## 6. 下一阶段建议
 
 1. 在 Windows runner 上实跑新增的 Windows job（含 NSIS/MSI 打包与 4 个 socket 测试）；
-2. 维护者生成并安全备份更新密钥、配置 Secrets 后，用 `workflow_dispatch` 指向 `desktop-v0.2.0` 做一次 dry-run，验证 manifest 汇总与 Latest 指针归属（不正式发布）；
+2. 维护者生成并安全备份更新密钥、配置 Secrets 后，在专用测试仓库/受控 tag 上验证 manifest 汇总与 Latest 指针归属 —— **不要**把 `Release desktop (Tauri)` 当成无副作用的 dry-run（见文末）；
 3. 再单独排期 OpenCode PTY spike；Agent Dock 等仍不在本阶段范围。
+
+---
+
+## 发布验证入口区分（勘误，2026-12-05 第三轮）
+
+此前报告中「用 `workflow_dispatch` 做一次 dry-run」的说法**不准确**，必须纠正：
+
+| 入口 | 作用 | 副作用 |
+|---|---|---|
+| `CI` workflow 的 `workflow_dispatch`（`.github/workflows/ci.yml`） | **安全的非发布验证入口**：跑 Swift / iOS+watchOS / Windows / macOS Tauri / Android / hygiene 六个 job，含无密钥的 NSIS+MSI 与 `.app` 测试打包 | 无 Release、无正式签名、无 `latest.json` 上传 |
+| `Release desktop (Tauri)` 的 `workflow_dispatch`（`.github/workflows/release-desktop.yml`） | **真实发布流程**：校验目标 tag → 建/复用 Draft → 签名公证 → 上传正式安装包、`.sig`、`latest.json` → `undraft` + `--latest=true` | **会**创建 Draft Release、上传正式资产并公开 Release；已有 Secrets 会被使用；**绝不能**称为 dry-run |
+
+- 想在正式发布前验证流程，只能用 `CI` 的手动触发（或本地的 `Scripts/updater-manifest.mjs --self-test` 等静态/单测）；
+- 要验证 manifest 汇总与 Latest 指针归属，应在**专用测试仓库或受控 tag**上跑完整发布，而不是在主仓库上"试一下"；
+- 本轮未运行 `Release desktop (Tauri)`，未创建任何 Draft / Release，未配置或生成正式密钥。
+
+## 第三轮补修结果（同一分支，2026-12-05）
+
+### Windows socket 行为修正前后
+
+| | 修正前 | 修正后 |
+|---|---|---|
+| Unix `SO_REUSEADDR` | true | true（保留 TIME_WAIT 恢复语义） |
+| Windows `SO_REUSEADDR` | 测试无条件下 **true 断言**，与生产代码"关闭"矛盾 | 生产关闭；Windows 测试用 `getsockopt` 读取真实值断言 **false** |
+| Windows `SO_EXCLUSIVEADDRUSE` | 无独立 option 验证 | bind 前设置，测试用 `getsockopt(-5)` 断言 **true** |
+| 端口劫持模拟 | 仅用我们自己的 `bind_listener` 试第二次绑定 | 新增：先起生产 listener（`0.0.0.0:port`），再用**原生 socket 主动打开 `SO_REUSEADDR`** 抢绑同一地址，必须失败（TC-HS-W01b） |
+| TIME_WAIT 恢复窗口 | 20×250ms = 5s | 40×250ms = 10s（仍是有界；超时后只有真被占用才回落且显式告警）；Windows TC-HS-W04 用同一窗口 |
+
+⚠️ Windows 的 socket option 查询、端口劫持模拟与 TIME_WAIT 恢复**只在本机 macOS 上做了代码/交叉编译层检查，未真实运行**；唯一可信验证是新加入的 Windows runner CI job。
+
+### Release tag SHA 解析
+
+`resolveTagSha()` 纯函数 + 7 例测试（13/13 全过）：
+- annotated（直接 ref + peeled ref）→ 取 peeled commit SHA；
+- lightweight（仅直接 ref）→ 取直接 SHA；
+- 不存在 / 输出为空 / 混入别的 tag / 同一 ref 多个不同 SHA / SHA 格式非法 → 一律拒绝，**不回退分支 HEAD**。
+
+workflow 改为同时查询 `refs/tags/$TAG` 与 `refs/tags/$TAG^{}`，由 `Scripts/resolve-tag-sha.mjs` 解析（输入仍只经 env，无 shell 插值）。
+
+### CI 分支触发
+
+`ci.yml` 的 `push.branches` 加入 `fix/tauri-release-win-socket`，后续向该分支 push 会自动跑六个 job（含 Windows 的 socket 测试与 NSIS/MSI 打包），`pull_request` 与 `workflow_dispatch` 保持不变。
+
+### 本地验证汇总
+
+`node Scripts/updater-manifest.mjs --self-test` ✅；`node --test Scripts/tests/*.test.mjs` **13/13** ✅；`check-update-channel` / `check-workflow-injection` / `check-tauri-release-config` ✅；`npm ci` / `tsc` / `vite build` ✅；`cargo test --locked` **392 passed / 0 failed**，`cargo check --locked --all-targets` ✅；`git diff --check` ✅。
+
+**仍未验证**：Windows runner 上的 5 个 Windows 专属 socket 测试、NSIS/MSI 打包、以及真实 Release 的 Manifest 汇总和 Latest 指针归属。

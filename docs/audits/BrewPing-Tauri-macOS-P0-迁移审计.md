@@ -285,3 +285,20 @@ BREWPING_HOME=/tmp/bp-p0-run BREWPING_PORT=18787 \
 测试：本地 macOS `cargo test` **391 passed / 0 failed**；Manifest 自测 5 场景全过；tag 解析单测 6/6；Windows FFI 函数单独交叉编译到 `x86_64-pc-windows-msvc` 通过（完整 Windows 构建需 Windows runner，本机因 ring 的 Windows SDK 头文件缺失无法完成）。
 
 **没有解决/未验证**：OpenCode 交互式 PTY 仍是迁移阻塞项；Windows 真机与 Windows CI 新步骤尚未运行（本分支按要求不推送）；正式公钥、Secrets、Apple 公证仍缺失，不具备正式 Release 条件。
+
+## 勘误（第三轮）：CI dispatch ≠ Release dispatch
+
+- `.github/workflows/ci.yml` 的 `workflow_dispatch`：**安全**的非发布验证，六个 job、无正式签名、不产出 Release 资产；
+- `.github/workflows/release-desktop.yml` 的 `workflow_dispatch`：**真实发布**，会建 Draft、上传正式安装包/签名/latest.json、undraft 并抢占 Latest 指针，不是 dry-run；
+- 本分支仅把 push 触发扩展到 `fix/tauri-release-win-socket`，让修复分支自动跑 CI；**没有**运行发布 workflow，也没有创建任何 Release。
+
+## 第三轮补修（同分支）
+
+- `listener_sets_reuse_address` 拆为 `#[cfg(unix)]`；新增 Windows 专用 `getsockopt` 断言（SO_REUSEADDR=false / SO_EXCLUSIVEADDRUSE=true）；
+- 新增端口劫持回归：生产 listener 监听 `0.0.0.0:port` 后，原生 socket 主动开 `SO_REUSEADDR` 抢绑必须失败（Windows TC-HS-W01b，Unix  counterparts TC-HS-01b）；
+- Windows TIME_WAIT 有界重试 5s → 10s，仍保留"真被占用才回落 + 显式告警"；
+- Release SHA 解析支持 annotated（peeled 优先）与 lightweight（直接 SHA），异常输入一律拒绝（13 例 node 测试全过）；
+- `ci.yml` push 分支加 `fix/tauri-release-win-socket`，修复分支自动跑完整 CI；
+- 文档纠正：`CI` 的 workflow_dispatch 是安全验证入口，`Release desktop (Tauri)` 的 workflow_dispatch 是真实发布（会建 Draft / 上传资产 / 公开 Release），不得再称 dry-run。
+
+Windows 专属测试与安装包构建仍需 Windows runner 实跑；本轮未推送、未发布。
