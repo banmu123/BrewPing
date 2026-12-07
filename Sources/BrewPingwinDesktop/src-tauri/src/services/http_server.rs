@@ -691,8 +691,9 @@ async fn handle_send_message(
     // ── 幂等（任务 §14）────────────────────────────────────────────────────
     // Wear / 手机网络超时后重试时带同一个客户端 commandId：若桌面端已注册过该
     // 命令（含执行中 / 已完成），直接返回其当前状态，**绝不重复执行**。
-    // 注意：挂在授权门卫上的命令（pending_approval）不在 CommandStore 里，
-    // 重试会重新走授权判定 —— 与首次行为一致，语义正确。
+    // 挂在授权门卫上的命令（pending_approval）不在 CommandStore 里：
+    // 由 command_submission 的幂等键保证重放回**同一条审批**或终态，
+    // 绝不新建第二条审批（见 check_with_idempotent）。
     if let Some(client_id) = body.command_id.as_deref() {
         if !client_id.trim().is_empty() {
             if let Some(existing) = state.command_store.get(client_id.trim()).await {
@@ -1193,8 +1194,9 @@ async fn handle_decide_approval(
     match super::command_submission::decide_approval(&state, &id, &body.action, None).await {
         Ok(decision) => {
             if decision.status == "approved" {
-                // 保持既有 SuccessResponse 响应体，iOS / Watch 无需改解析。
-                Json(SuccessResponse {
+                // 保持既有 SuccessResponse 响应体，iOS / Watch 无需改解析；
+                // `conversationId` 是额外的兼容字段（Watch 语音路径靠它对齐对话页）。
+                let mut payload = serde_json::to_value(SuccessResponse {
                     success: true,
                     default_agent: None,
                     session_id: decision.conversation_id.clone(),
@@ -1202,7 +1204,13 @@ async fn handle_decide_approval(
                     command_id: decision.command_id.clone(),
                     error: None,
                 })
-                .into_response()
+                .unwrap_or_else(|_| serde_json::json!({ "success": true }));
+                if let Some(conv) = decision.conversation_id.as_deref() {
+                    if !conv.is_empty() {
+                        payload["conversationId"] = serde_json::json!(conv);
+                    }
+                }
+                Json(payload).into_response()
             } else {
                 Json(serde_json::json!({
                     "success": true,
