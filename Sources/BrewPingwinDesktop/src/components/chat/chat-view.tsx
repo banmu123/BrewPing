@@ -6,6 +6,7 @@ import { MarkdownRenderer } from "./markdown-renderer";
 import { cn } from "../../lib/utils";
 import { CONVERSATION_CONTENT_WIDTH_CLASS } from "../../lib/conversation-layout";
 import { useI18n, intlLocale } from "../../i18n";
+import type { ApprovalAction, ApprovalCard } from "../../approval/state";
 
 // ─── 消息模型：对话转录是权威数据源（方案 §6.3）──────────────────────────────
 
@@ -125,6 +126,8 @@ export function ChatView({
   onSend,
   composerToolbar,
   composerTopBar,
+  approvalCards = [],
+  onDecideApproval,
 }: {
   /** 权威转录（后端 conversation store），不再从终端行推导 */
   messages: ChatMessage[];
@@ -139,8 +142,11 @@ export function ChatView({
   composerToolbar?: ReactNode;
   /** composer 卡片上方的独立条（工作目录选择），与卡片同宽 */
   composerTopBar?: ReactNode;
+  /** 当前对话待确认 / 已裁决的审批卡片（pending 阶段不显示思考动画） */
+  approvalCards?: ApprovalCard[];
+  onDecideApproval?: (id: string, action: ApprovalAction) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const isStreaming =
     isBusy &&
     messages.length > 0 &&
@@ -168,11 +174,19 @@ export function ChatView({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* 消息滚动区：全幅容器（规格 §3 铁律 1），行内各自进列（铁律 2） */}
-      {messages.length === 0 && !showThinking ? (
+      {messages.length === 0 && !showThinking && approvalCards.length === 0 ? (
         <LandingGreeting agentName={agentName} />
       ) : (
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto py-4">
           <MessageList messages={messages} isStreaming={isStreaming} />
+          {approvalCards.map((card) => (
+            <ApprovalCardView
+              key={card.approvalId}
+              card={card}
+              zh={locale === "zh"}
+              onDecide={onDecideApproval}
+            />
+          ))}
           {/* 思考指示器必须在同一内容列容器内（否则贴到全宽容器最左，与回复文字错位） */}
           {showThinking && (
             <div className={CONVERSATION_CONTENT_WIDTH_CLASS}>
@@ -244,6 +258,115 @@ function LandingGreeting({ agentName }: { agentName: string }) {
         <p className="text-center text-sm text-muted-foreground">
           {t("chat.landingHint")}
         </p>
+      </div>
+    </div>
+  );
+}
+
+// ─── 审批卡片（P1.1）────────────────────────────────────────────────────────
+// pending 阶段只显示命令正文与命中原因，绝不显示思考动画；按钮只发裁决请求，
+// 由后端唯一裁决服务执行，UI 不判断命令安全性、不直接启动 Agent。
+
+function ApprovalCardView({
+  card,
+  zh,
+  onDecide,
+}: {
+  card: ApprovalCard;
+  zh: boolean;
+  onDecide?: (id: string, action: ApprovalAction) => void;
+}) {
+  const awaiting = card.status === "awaitingApproval" || card.status === "pending";
+  const linking = card.status === "approvedAwaitingCommand";
+  const waitMs = linking && card.approvedAtMs ? Date.now() - card.approvedAtMs : 0;
+  const waitSeconds = Math.max(0, Math.floor(waitMs / 1000));
+  const title = awaiting
+    ? zh ? "命令需要确认" : "Command needs approval"
+    : linking
+      ? zh ? "已批准，正在关联执行任务" : "Approved — linking execution task"
+      : card.status === "approved"
+        ? zh ? "已批准" : "Approved"
+        : card.status === "denied"
+          ? zh ? "已拒绝" : "Denied"
+          : card.status === "expired"
+            ? zh ? "已过期" : "Expired"
+            : zh ? "执行失败" : "Failed";
+
+  return (
+    <div className={CONVERSATION_CONTENT_WIDTH_CLASS}>
+      <div className="mb-4 rounded-xl border border-warning/40 bg-warning/5 p-3.5">
+        <div className="mb-2 flex items-center justify-between gap-3">
+          <span className="text-xs font-semibold text-warning">{title}</span>
+          <span className="font-mono text-[10px] text-muted-foreground">
+            {card.approvalId}
+          </span>
+        </div>
+        <pre className="mb-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-background/70 p-2.5 font-mono text-xs text-foreground">
+          {card.text}
+        </pre>
+        {card.reasons.length > 0 && (
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            {card.reasons.map((reason) => (
+              <span
+                key={reason.code}
+                className="rounded-md bg-warning/15 px-2 py-0.5 font-mono text-[10px] text-warning"
+                title={reason.detail || reason.code}
+              >
+                {reason.code}
+              </span>
+            ))}
+          </div>
+        )}
+        {card.error && (
+          <div className="mb-2 text-[11px] text-destructive">{card.error}</div>
+        )}
+        {awaiting ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={card.deciding || !onDecide}
+              className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
+              onClick={() => onDecide?.(card.approvalId, "approve")}
+            >
+              {zh ? "允许一次" : "Approve Once"}
+            </button>
+            <button
+              type="button"
+              disabled={card.deciding || !onDecide}
+              className="rounded-lg border border-border px-3 py-1.5 text-xs disabled:opacity-50"
+              onClick={() => onDecide?.(card.approvalId, "always_approve")}
+            >
+              {zh ? "总是允许该类型" : "Always Allow This Type"}
+            </button>
+            <button
+              type="button"
+              disabled={card.deciding || !onDecide}
+              className="rounded-lg border border-destructive/50 px-3 py-1.5 text-xs text-destructive disabled:opacity-50"
+              onClick={() => onDecide?.(card.approvalId, "deny")}
+            >
+              {zh ? "拒绝" : "Deny"}
+            </button>
+            <span className="ml-auto text-[10px] text-muted-foreground">
+              {new Date(card.expiresAt).toLocaleTimeString()}
+            </span>
+          </div>
+        ) : linking ? (
+          // 关联窗口通常只有毫秒级；超过 5 秒给出可诊断耗时，不静默丢弃、也不提示重发。
+          <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-warning" />
+            <span>
+              {zh ? "等待执行任务关联" : "Waiting for execution task"}
+              {waitSeconds >= 5 ? ` · ${waitSeconds}s` : ""}
+            </span>
+            <span className="font-mono">{card.approvalId}</span>
+          </div>
+        ) : (
+          card.commandId && (
+            <div className="font-mono text-[10px] text-muted-foreground">
+              {card.commandId}
+            </div>
+          )
+        )}
       </div>
     </div>
   );

@@ -51,7 +51,7 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if app.messages.isEmpty && !showIndicator {
+            if app.messages.isEmpty && !showIndicator && app.currentApprovalCards.isEmpty {
                 LandingGreeting(agentName: app.convAgentName)
             } else {
                 messageScroll
@@ -70,6 +70,11 @@ struct ChatView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
                         MessageList(messages: app.messages, isStreaming: isStreaming)
+
+                        // 审批卡片：pending 阶段显示原始命令与命中原因，不显示思考动画。
+                        ForEach(app.currentApprovalCards) { card in
+                            ConversationColumn { ApprovalCardView(card: card) }
+                        }
 
                         if showIndicator {
                             ConversationColumn { RunStatusIndicator() }
@@ -862,5 +867,122 @@ struct ComposerTextView: NSViewRepresentable {
 
         func textDidBeginEditing(_ notification: Notification) { parent.onFocusChange(true) }
         func textDidEndEditing(_ notification: Notification) { parent.onFocusChange(false) }
+    }
+}
+
+// MARK: - 审批卡片（P1.1）
+
+/// pending 阶段只展示原始命令与危险规则命中原因，不显示思考动画；
+/// 三个按钮只调用 `DesktopAppState.decideApproval`（后端统一裁决服务），
+/// UI 不判断命令安全性、也不直接启动 Agent。
+struct ApprovalCardView: View {
+    @EnvironmentObject private var i18n: I18n
+    @EnvironmentObject private var app: DesktopAppState
+
+    let card: DesktopApprovalCard
+
+    private var zh: Bool { i18n.locale == .zh }
+
+    private var title: String {
+        if card.isAwaiting { return zh ? "命令需要确认" : "Command needs approval" }
+        switch card.status {
+        case "approved": return zh ? "已批准" : "Approved"
+        case "denied": return zh ? "已拒绝" : "Denied"
+        case "expired": return zh ? "已过期" : "Expired"
+        default: return zh ? "执行失败" : "Failed"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(LatteFont.xs.weight(.semibold))
+                    .foregroundStyle(Latte.warning)
+                Spacer()
+                Text(card.approvalID)
+                    .font(LatteFont.font10.monospaced())
+                    .foregroundStyle(Latte.mutedForeground)
+            }
+
+            Text(card.text)
+                .font(LatteFont.xs.monospaced())
+                .foregroundStyle(Latte.foreground)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Latte.background.opacity(0.7))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            if !card.reasons.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(card.reasons, id: \.code) { reason in
+                        Text(reason.code)
+                            .font(LatteFont.font10.monospaced())
+                            .foregroundStyle(Latte.warning)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Latte.warning.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .help(reason.detail.isEmpty ? reason.code : "\(reason.code): \(reason.detail)")
+                    }
+                }
+            }
+
+            if let error = card.error, !error.isEmpty {
+                Text(error)
+                    .font(LatteFont.font10)
+                    .foregroundStyle(Latte.destructive)
+            }
+
+            if card.isAwaiting {
+                HStack(spacing: 8) {
+                    approvalButton(zh ? "允许一次" : "Approve Once", primary: true, action: "approve")
+                    approvalButton(zh ? "总是允许该类型" : "Always Allow This Type", action: "always_approve")
+                    approvalButton(zh ? "拒绝" : "Deny", destructive: true, action: "deny")
+                    Spacer()
+                    Text(card.expiresAt, style: .time)
+                        .font(LatteFont.font10)
+                        .foregroundStyle(Latte.mutedForeground)
+                }
+            } else if let commandID = card.commandID, !commandID.isEmpty {
+                Text(commandID)
+                    .font(LatteFont.font10.monospaced())
+                    .foregroundStyle(Latte.mutedForeground)
+            }
+        }
+        .padding(14)
+        .background(Latte.warning.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Latte.warning.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private func approvalButton(
+        _ title: String,
+        primary: Bool = false,
+        destructive: Bool = false,
+        action: String
+    ) -> some View {
+        Button {
+            Task { await app.decideApproval(id: card.approvalID, action: action) }
+        } label: {
+            Text(title)
+                .font(LatteFont.xs)
+                .foregroundStyle(
+                    primary ? Latte.primaryForeground : (destructive ? Latte.destructive : Latte.foreground)
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    primary ? Latte.primary : (destructive ? Latte.destructive.opacity(0.1) : Latte.secondary)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .disabled(card.deciding)
+        .opacity(card.deciding ? 0.5 : 1)
     }
 }

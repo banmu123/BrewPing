@@ -5,6 +5,7 @@ pub mod claude_config;
 pub mod cli_takeover;
 pub mod codex_provider_config;
 pub mod command_runner;
+pub mod command_submission;
 pub mod conversation_api;
 pub mod conversation_store;
 pub mod danger_pattern;

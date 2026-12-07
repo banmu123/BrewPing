@@ -147,6 +147,12 @@ public final class ApprovalGate {
         return pending[id]
     }
 
+    /// 一条 pending 的自动作废时刻。桌面审批卡片据此显示倒计时/过期态，
+    /// 不必在 UI 里复制 TTL 常量（TTL 仍只有这里一份）。
+    func expiresAt(for approval: PendingApproval) -> Date {
+        approval.createdAt.addingTimeInterval(pendingTTL)
+    }
+
     // MARK: - Outcome（审批终态）
 
     /// 一条审批此刻的**原子**快照：挂起中 / 已有终态 / 根本不存在，三者互斥。

@@ -76,6 +76,10 @@ pub struct PendingApproval {
     /// 序列化为 ISO8601（秒级、UTC），与 macOS `ISO8601DateFormatter()` 输出一致。
     #[serde(serialize_with = "serialize_iso8601")]
     pub created_at: DateTime<Utc>,
+    /// 自动作废时刻 = created_at + PENDING_TTL_SECS。桌面 UI 据此显示倒计时，
+    /// 无需自己猜 TTL（与 macOS `DesktopPendingApproval.expiresAt` 对齐）。
+    #[serde(serialize_with = "serialize_iso8601")]
+    pub expires_at: DateTime<Utc>,
     /// 提交时所属的对话：批准后回**同一条对话**执行（对齐 macOS
     /// `ApprovalGate.PendingApproval.conversationID`）。不随 API 暴露。
     #[serde(skip_serializing)]
@@ -95,6 +99,10 @@ pub enum Decision {
     Allow,
     /// 挂起，等用户确认。
     Pending(PendingApproval),
+    /// 同一幂等键已有一条审批走到了终态。重放时**绝不**新建第二条审批、
+    /// 也绝不重新执行（HTTP 重试在非 pending 情况下由 CommandStore 兜底，
+    /// 这里覆盖的是 pending / denied / expired 阶段的重试）。
+    AlreadyResolved(ApprovalOutcome),
 }
 
 /// 用户对某条 pending 做出的决定。
@@ -184,6 +192,9 @@ struct Inner {
     mode: ApprovalMode,
     always_allow_codes: HashSet<String>,
     pending: HashMap<String, PendingApproval>,
+    /// 客户端幂等键（HTTP `commandId`）→ approvalID。只记录**挂起过**的命令；
+    /// 放行命令由 CommandStore 按同一键去重，两侧合起来覆盖所有重试阶段。
+    idempotency: HashMap<String, String>,
     /// 已出队的审批终态，按 approvalID 索引。只放内存：pending 队列本身也是内存态，
     /// 进程重启后两者一起消失，客户端拿到 404 后按「结果不可用」收敛。
     outcomes: HashMap<String, ApprovalOutcome>,
@@ -193,6 +204,8 @@ struct Inner {
 pub struct ApprovalGate {
     inner: Mutex<Inner>,
     path: PathBuf,
+    /// pending TTL（秒）。生产恒为 `PENDING_TTL_SECS`；测试可注入负值快速验证过期。
+    pending_ttl: i64,
 }
 
 impl ApprovalGate {
@@ -203,10 +216,16 @@ impl ApprovalGate {
 
     /// 指定持久化路径构造（便于测试与多环境隔离）。
     pub fn with_path(path: PathBuf) -> Self {
+        Self::with_ttl(path, PENDING_TTL_SECS)
+    }
+
+    /// 测试专用：注入 TTL，避免为了验证 expired 真的睡 5 分钟。
+    pub fn with_ttl(path: PathBuf, pending_ttl: i64) -> Self {
         let inner = load_stored(&path);
         Self {
             inner: Mutex::new(inner),
             path,
+            pending_ttl,
         }
     }
 
@@ -252,35 +271,47 @@ impl ApprovalGate {
         mode: ApprovalMode,
         conversation_id: Option<&str>,
     ) -> Decision {
+        self.check_with_idempotent(text, mode, conversation_id, None)
+    }
+
+    /// 与 `check_with` 同一套判定，额外接受客户端幂等键。
+    ///
+    /// 🚨 审批判定只允许发生一次：同一 `client_command_id` 的重放在 pending 阶段
+    /// 返回同一条审批，在已裁决阶段返回终态 —— 绝不新建第二条 pending、更不执行两次。
+    pub fn check_with_idempotent(
+        &self,
+        text: &str,
+        mode: ApprovalMode,
+        conversation_id: Option<&str>,
+        client_key: Option<&str>,
+    ) -> Decision {
         let mut inner = self.inner.lock().expect("approval gate poisoned");
-        match mode {
-            ApprovalMode::Auto => Decision::Allow,
-            ApprovalMode::AskAll => {
-                let reasons = vec![DangerHit {
-                    code: "ask_all".to_string(),
-                    detail: String::new(),
-                }];
-                Decision::Pending(make_pending(&mut inner, text, reasons, conversation_id))
+        prune_expired(&mut inner, self.pending_ttl);
+        let key = client_key.map(str::trim).filter(|k| !k.is_empty());
+        if let (Some(key), Some(id)) = (
+            key,
+            key.and_then(|k| inner.idempotency.get(k).cloned()),
+        ) {
+            if let Some(outcome) = inner.outcomes.get(&id) {
+                return Decision::AlreadyResolved(outcome.clone());
             }
-            ApprovalMode::Safe => {
-                let hits: Vec<DangerHit> = danger_pattern::detect(text)
-                    .into_iter()
-                    .filter(|hit| !inner.always_allow_codes.contains(&hit.code))
-                    .collect();
-                if hits.is_empty() {
-                    Decision::Allow
-                } else {
-                    Decision::Pending(make_pending(&mut inner, text, hits, conversation_id))
-                }
+            if let Some(approval) = inner.pending.get(&id) {
+                return Decision::Pending(approval.clone());
             }
+            inner.idempotency.remove(key);
         }
+        let decision = check_locked(&mut inner, text, mode, conversation_id, self.pending_ttl);
+        if let (Decision::Pending(approval), Some(key)) = (&decision, key) {
+            inner.idempotency.insert(key.to_string(), approval.id.clone());
+        }
+        decision
     }
 
     // ─── Pending queue ───────────────────────────────────────────────────────
 
     pub fn pending_approvals(&self) -> Vec<PendingApproval> {
         let mut inner = self.inner.lock().expect("approval gate poisoned");
-        prune_expired(&mut inner);
+        prune_expired(&mut inner, self.pending_ttl);
         let mut list: Vec<PendingApproval> = inner.pending.values().cloned().collect();
         list.sort_by_key(|a| a.created_at);
         list
@@ -303,7 +334,7 @@ impl ApprovalGate {
     /// 客户端因此能收到「超时」这个明确终态，而不是干等她自己的看门狗。
     pub fn snapshot(&self, id: &str) -> ApprovalSnapshot {
         let mut inner = self.inner.lock().expect("approval gate poisoned");
-        prune_expired(&mut inner);
+        prune_expired(&mut inner, self.pending_ttl);
         if let Some(outcome) = inner.outcomes.get(id) {
             return ApprovalSnapshot::Resolved(outcome.clone());
         }
@@ -359,7 +390,7 @@ impl ApprovalGate {
     pub fn decide(&self, id: &str, action: &str) -> Option<Resolution> {
         let mut inner = self.inner.lock().expect("approval gate poisoned");
         // 先清理过期项：TTL 之外本来就不该再被执行（早期实现的 TTL 只在列表查询时生效）。
-        prune_expired(&mut inner);
+        prune_expired(&mut inner, self.pending_ttl);
         let approval = inner.pending.remove(id)?;
         let reason_codes: Vec<String> = approval.reasons.iter().map(|r| r.code.clone()).collect();
 
@@ -422,27 +453,65 @@ impl Default for ApprovalGate {
 
 // ─── Internals ───────────────────────────────────────────────────────────────
 
+/// 单次加锁内的判定本体。`check_with` 与 `check_with_idempotent` 共用，
+/// 避免「HTTP 先 check 一次、submit 再 check 一次」的双判定漂移。
+fn check_locked(
+    inner: &mut Inner,
+    text: &str,
+    mode: ApprovalMode,
+    conversation_id: Option<&str>,
+    pending_ttl: i64,
+) -> Decision {
+    match mode {
+        ApprovalMode::Auto => Decision::Allow,
+        ApprovalMode::AskAll => Decision::Pending(make_pending(
+            inner,
+            text,
+            vec![DangerHit {
+                code: "ask_all".to_string(),
+                detail: String::new(),
+            }],
+            conversation_id,
+            pending_ttl,
+        )),
+        ApprovalMode::Safe => {
+            let hits: Vec<DangerHit> = danger_pattern::detect(text)
+                .into_iter()
+                .filter(|hit| !inner.always_allow_codes.contains(&hit.code))
+                .collect();
+            if hits.is_empty() {
+                Decision::Allow
+            } else {
+                Decision::Pending(make_pending(inner, text, hits, conversation_id, pending_ttl))
+            }
+        }
+    }
+}
+
 fn make_pending(
     inner: &mut Inner,
     text: &str,
     reasons: Vec<DangerHit>,
     conversation_id: Option<&str>,
+    pending_ttl: i64,
 ) -> PendingApproval {
+    let now = Utc::now();
     let approval = PendingApproval {
         id: format!("apv_{}", Uuid::new_v4().simple()),
         text: text.to_string(),
         reasons,
-        created_at: Utc::now(),
+        created_at: now,
+        expires_at: now + Duration::seconds(pending_ttl),
         conversation_id: conversation_id.map(|c| c.to_string()),
     };
     inner.pending.insert(approval.id.clone(), approval.clone());
     approval
 }
 
-fn prune_expired(inner: &mut Inner) {
+fn prune_expired(inner: &mut Inner, pending_ttl: i64) {
     let now = Utc::now();
     // 1) 过期 pending → 记为 expired（这一步让超时对客户端可见）
-    let cutoff = now - Duration::seconds(PENDING_TTL_SECS);
+    let cutoff = now - Duration::seconds(pending_ttl);
     let expired: Vec<String> = inner
         .pending
         .iter()
@@ -464,6 +533,10 @@ fn prune_expired(inner: &mut Inner) {
             );
         }
     }
+    // 幂等索引只保留仍可查询到的审批（pending 或终态）；终态被淘汰后重放视为新请求。
+    inner
+        .idempotency
+        .retain(|_, id| inner.pending.contains_key(id) || inner.outcomes.contains_key(id));
     // 2) 终态记录按时间淘汰，并按条数封顶，避免长时间运行后无限增长
     let outcome_cutoff = now - Duration::seconds(OUTCOME_TTL_SECS);
     inner.outcomes.retain(|_, r| r.resolved_at > outcome_cutoff);
@@ -600,6 +673,7 @@ mod tests {
                 assert!(a.reasons.iter().any(|r| r.code == "rm_root"));
             }
             Decision::Allow => panic!("危险命令必须挂起"),
+            Decision::AlreadyResolved(_) => panic!("不应返回终态"),
         }
         let _ = std::fs::remove_file(path);
     }
@@ -615,6 +689,7 @@ mod tests {
                 assert_eq!(a.reasons[0].code, "ask_all");
             }
             Decision::Allow => panic!("askAll 模式下必须挂起"),
+            Decision::AlreadyResolved(_) => panic!("不应返回终态"),
         }
         let _ = std::fs::remove_file(path);
     }
@@ -636,6 +711,7 @@ mod tests {
         let id = match g.check("sudo reboot") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert_eq!(g.pending_approvals().len(), 1);
 
@@ -653,6 +729,7 @@ mod tests {
         let id = match g.check("git reset --hard HEAD~3") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let r = g.decide(&id, "deny").expect("deny 应成功");
         assert_eq!(r.action, "deny");
@@ -668,6 +745,7 @@ mod tests {
         let id = match g.check("sudo apt update") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let r = g.decide(&id, "always_approve").expect("always_approve 应成功");
         assert_eq!(r.action, "always_approve");
@@ -691,6 +769,7 @@ mod tests {
         let id = match g.check("hello") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         g.decide(&id, "always_approve").expect("应返回 resolution");
         assert!(
@@ -709,6 +788,7 @@ mod tests {
         let id = match g.check("chmod 777 /") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert!(g.decide(&id, "approve").is_some());
         assert!(g.decide(&id, "approve").is_none(), "重复处理应返回 None");
@@ -722,6 +802,7 @@ mod tests {
         let id = match g.check("dd if=/dev/zero of=/dev/sda") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert!(g.decide(&id, "banana").is_none());
         assert!(g.pending_approvals().is_empty());
@@ -758,6 +839,7 @@ mod tests {
         let approval = match g.check("DROP TABLE users;") {
             Decision::Pending(a) => a,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let v = serde_json::to_value(&approval).unwrap();
         assert!(v["id"].is_string());
@@ -780,6 +862,7 @@ mod tests {
         let id = match g.check("rm -rf /tmp/x") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         // 直接构造一条已过期的 pending，模拟"挂起半天没人管"
         {
@@ -828,6 +911,7 @@ mod tests {
         let id = match g.check_with("rm -rf /tmp/x", ApprovalMode::Safe, Some("conv_42")) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         // approve → Resolution 带上提交时的对话，执行回 conv_42
         let resolution = g.decide(&id, "approve").expect("approve 应有决议");
@@ -837,6 +921,7 @@ mod tests {
         let id2 = match g.check_with("DROP TABLE users;", ApprovalMode::Safe, Some("conv_43")) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let resolution2 = g.decide(&id2, "deny").expect("deny 应有决议");
         assert_eq!(resolution2.action, "deny");
@@ -845,6 +930,7 @@ mod tests {
         let id3 = match g.check_with("rm -rf /tmp/y", ApprovalMode::Safe, None) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let resolution3 = g.decide(&id3, "approve").expect("approve 应有决议");
         assert!(resolution3.conversation_id.is_none());
@@ -860,6 +946,7 @@ mod tests {
         let id = match g.check_with("rm -rf /tmp/x", ApprovalMode::Safe, Some("conv_7")) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert!(g.outcome(&id).is_none(), "还挂着的时候没有终态");
 
@@ -879,6 +966,55 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    // P1.1.1-B  snapshot 必须能表达「已批准但 commandId 还没关联」的中间态，
+    //            并在 attach 后返回同一 approvalId 与真实 commandId。
+    #[test]
+    fn snapshot_reports_approved_without_then_with_command_id() {
+        let (g, path) = gate("outcome-approve-window");
+        let id = match g.check("rm -rf /tmp/x") {
+            Decision::Pending(a) => a.id,
+            Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
+        };
+        g.decide(&id, "approve").expect("approve 应有决议");
+
+        match g.snapshot(&id) {
+            ApprovalSnapshot::Resolved(outcome) => {
+                assert_eq!(outcome.status, ApprovalOutcomeStatus::Approved);
+                assert!(outcome.command_id.is_none(), "关联前 snapshot 必须是 approved + null");
+            }
+            _ => panic!("批准后 snapshot 必须返回终态"),
+        }
+
+        g.attach_command(&id, "cmd_window", Some("conv_7"));
+        match g.snapshot(&id) {
+            ApprovalSnapshot::Resolved(outcome) => {
+                assert_eq!(outcome.approval_id, id);
+                assert_eq!(outcome.status, ApprovalOutcomeStatus::Approved);
+                assert_eq!(outcome.command_id.as_deref(), Some("cmd_window"));
+            }
+            _ => panic!("attach 后 snapshot 必须仍返回同一审批"),
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    // P1.1.1-B  拒绝是粘性终态：同一 approvalId 不能再被批准。
+    #[test]
+    fn denied_approval_cannot_be_approved_again() {
+        let (g, path) = gate("outcome-deny-sticky");
+        let id = match g.check("git reset --hard HEAD~2") {
+            Decision::Pending(a) => a.id,
+            Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
+        };
+        g.decide(&id, "deny").expect("deny 应有决议");
+        assert!(g.decide(&id, "approve").is_none(), "已拒绝的审批不能再批准");
+        let outcome = g.outcome(&id).expect("拒绝终态必须保留");
+        assert_eq!(outcome.status, ApprovalOutcomeStatus::Denied);
+        assert!(outcome.command_id.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
     // TC-AG-18  拒绝 → denied，且绝不带 commandId
     #[test]
     fn deny_records_denied_outcome() {
@@ -886,6 +1022,7 @@ mod tests {
         let id = match g.check("git reset --hard HEAD~2") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         g.decide(&id, "deny").expect("deny 应有决议");
         let outcome = g.outcome(&id).expect("拒绝也必须有终态");
@@ -902,6 +1039,7 @@ mod tests {
         let id = match g.check("chmod 777 /etc/passwd") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         {
             let mut inner = g.inner.lock().unwrap();
@@ -923,6 +1061,7 @@ mod tests {
         let id = match g.check("sudo reboot") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert!(g.decide(&id, "banana").is_none());
         let outcome = g.outcome(&id).expect("未知 action 也要有终态");
@@ -942,6 +1081,7 @@ mod tests {
         let id = match g.check("rm -rf /tmp/x") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         g.decide(&id, "approve").expect("approve 应有决议");
         g.mark_failed(&id, "conversation not found");
@@ -959,14 +1099,17 @@ mod tests {
         let mine = match g.check_with("rm -rf /tmp/a", ApprovalMode::Safe, Some("conv_shared")) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let theirs = match g.check_with("rm -rf /tmp/b", ApprovalMode::Safe, Some("conv_shared")) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         let third = match g.check_with("sudo reboot", ApprovalMode::Safe, None) {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         assert_ne!(mine, theirs);
 
@@ -1007,6 +1150,7 @@ mod tests {
         let id = match g.check("rm -rf /tmp/x") {
             Decision::Pending(a) => a.id,
             Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
         };
         match g.snapshot(&id) {
             ApprovalSnapshot::Pending(a) => assert_eq!(a.id, id),
@@ -1046,6 +1190,7 @@ mod tests {
             let id = match gate.check("rm -rf /tmp/x") {
                 Decision::Pending(a) => a.id,
                 Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
             };
             let saw_unknown = Arc::new(AtomicBool::new(false));
             let mut handles = Vec::new();

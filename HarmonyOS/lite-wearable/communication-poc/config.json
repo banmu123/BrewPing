@@ -1,0 +1,32 @@
+{
+  "appName": "BrewPing",
+  "versionName": "0.1.0",
+  "versionCode": 1,
+  "minPlatformVersion": 10,
+  "package": "com.brewping.watch.lite",
+  "deviceType": ["liteWearable"],
+  "distro": {
+    "deliveryWithInstall": true,
+    "moduleName": "entry",
+    "moduleType": "entry"
+  },
+  "module": {
+    "name": "entry",
+    "description": "BrewPing P1 通信探针",
+    "deviceType": ["liteWearable"],
+    "distro": {
+      "deliveryWithInstall": true,
+      "moduleName": "entry",
+      "moduleType": "entry"
+    },
+    "abilities": [
+      {
+        "name": "MainAbility",
+        "srcPath": "MainAbility",
+        "icon": "$media:icon",
+        "label": "BrewPing",
+        "launchType": "standard"
+      }
+    ]
+  }
+}

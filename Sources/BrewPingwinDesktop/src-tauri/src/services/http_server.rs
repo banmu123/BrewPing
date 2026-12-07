@@ -14,9 +14,7 @@ use tokio::sync::RwLock;
 
 use super::agent_config;
 use super::agent_discovery::{AgentEntry, AgentEntryApi};
-use super::approval_gate::{
-    ApprovalGate, ApprovalMode, ApprovalSnapshot, Decision, PendingApproval,
-};
+use super::approval_gate::{ApprovalGate, ApprovalMode, ApprovalSnapshot};
 use super::command_runner;
 use super::conversation_store::ConversationStore;
 use super::device_identity::DeviceIdentity;
@@ -266,7 +264,7 @@ struct SetModelBody {
 struct PendingApprovalResponse {
     success: bool,
     status: &'static str,
-    approval: PendingApproval,
+    approval: serde_json::Value,
 }
 
 /// 统一构造 JSON 响应（含自定义状态码）。
@@ -693,8 +691,9 @@ async fn handle_send_message(
     // ── 幂等（任务 §14）────────────────────────────────────────────────────
     // Wear / 手机网络超时后重试时带同一个客户端 commandId：若桌面端已注册过该
     // 命令（含执行中 / 已完成），直接返回其当前状态，**绝不重复执行**。
-    // 注意：挂在授权门卫上的命令（pending_approval）不在 CommandStore 里，
-    // 重试会重新走授权判定 —— 与首次行为一致，语义正确。
+    // 挂在授权门卫上的命令（pending_approval）不在 CommandStore 里：
+    // 由 command_submission 的幂等键保证重放回**同一条审批**或终态，
+    // 绝不新建第二条审批（见 check_with_idempotent）。
     if let Some(client_id) = body.command_id.as_deref() {
         if !client_id.trim().is_empty() {
             if let Some(existing) = state.command_store.get(client_id.trim()).await {
@@ -717,62 +716,89 @@ async fn handle_send_message(
         }
     }
 
-    // 授权档位是**对话级**设置：取该对话固化的档位，未设置才回落全局默认
-    //（旧对话 / iOS 创建的对话没有显式档位）。
-    let target_conv = body
-        .conversation_id
-        .as_deref()
-        .and_then(|id| state.conversations.get(id));
-    let effective_mode = target_conv
-        .as_ref()
-        .and_then(|conv| conv.approval_mode.as_deref().and_then(ApprovalMode::parse))
-        .unwrap_or_else(|| state.approval.mode());
-
-    match state.approval.check_with(
+    // 🚨 判定与执行统一走 service：这里不再自己调 check_with，也不再直接调
+    // submit_command。四个入口（桌面 Tauri / HTTP / 建对话首条消息 / 批准后执行）
+    // 共用同一条业务规则，审批只判定一次。
+    let effective_mode =
+        super::command_submission::effective_mode(&state, body.conversation_id.as_deref());
+    match super::command_submission::submit_with_approval(
+        &state,
         &body.text,
+        body.conversation_id.as_deref(),
         effective_mode,
-        target_conv.as_ref().map(|c| c.id.as_str()),
-    ) {
-        Decision::Pending(approval) => pending_approval_response(approval),
-        Decision::Allow => match submit_command(
-            &state,
-            &body.text,
-            body.conversation_id.as_deref(),
-            body.agent_id.as_deref(),
-            None,
-            body.command_id.as_deref(),
-        )
-        .await
-        {
-            Ok(response) => Json(response).into_response(),
-            Err(StatusCode::NOT_FOUND) => json_response(
-                404,
-                serde_json::json!({
-                    "success": false,
-                    "error": "conversation not found"
-                }),
-            ),
-            Err(StatusCode::CONFLICT) => json_response(
-                409,
-                serde_json::json!({
-                    "success": false,
-                    "error": "conversation is archived — restore it first"
-                }),
-            ),
-            // 兜底（当前 resolve 已不返回 Err；留作防御，真实原因打进 error）
-            Err(_) => json_response(
-                400,
-                serde_json::json!({
-                    "success": false,
-                    "error": "failed to resolve command target"
-                }),
-            ),
-        },
+        None,
+        body.command_id.as_deref(),
+    )
+    .await
+    {
+        Ok(super::command_submission::SubmitOutcome::Submitted {
+            conversation_id,
+            command_id,
+            status,
+        }) => Json(SuccessResponse {
+            success: true,
+            default_agent: None,
+            // 必须用执行层解析出的真实对话：无 conversationId 时后端会自动新建，
+            // 沿用请求体里的 None 会让 iOS / Watch 拿不到刚创建的对话。
+            session_id: Some(conversation_id),
+            status: Some(status),
+            command_id: Some(command_id),
+            error: None,
+        })
+        .into_response(),
+        Ok(super::command_submission::SubmitOutcome::PendingApproval {
+            approval_id,
+            conversation_id,
+            text,
+            reasons,
+            created_at,
+            expires_at,
+        }) => pending_approval_response(serde_json::json!({
+            "id": approval_id,
+            "text": text,
+            "reasons": reasons,
+            "createdAt": created_at,
+            "expiresAt": expires_at,
+            "conversationId": conversation_id,
+        })),
+        Ok(super::command_submission::SubmitOutcome::Resolved {
+            status, command_id, conversation_id, error, ..
+        }) => json_response(
+            200,
+            serde_json::json!({
+                "success": true,
+                "status": status,
+                "commandId": command_id,
+                "conversationId": conversation_id,
+                "error": error,
+            }),
+        ),
+        Err(StatusCode::NOT_FOUND) => json_response(
+            404,
+            serde_json::json!({
+                "success": false,
+                "error": "conversation not found"
+            }),
+        ),
+        Err(StatusCode::CONFLICT) => json_response(
+            409,
+            serde_json::json!({
+                "success": false,
+                "error": "conversation is archived — restore it first"
+            }),
+        ),
+        Err(_) => json_response(
+            400,
+            serde_json::json!({
+                "success": false,
+                "error": "failed to resolve command target"
+            }),
+        ),
     }
 }
 
 /// 命中危险模式时的响应体（`status` 为 `pending_approval`，携带领取确认的命令）。
-fn pending_approval_response(approval: PendingApproval) -> Response {
+fn pending_approval_response(approval: serde_json::Value) -> Response {
     json_response(
         200,
         PendingApprovalResponse {
@@ -1163,99 +1189,53 @@ async fn handle_decide_approval(
         );
     }
 
-    let Some(resolution) = state.approval.decide(&id, &body.action) else {
-        return json_response(
+    // 🚨 与桌面 Tauri 共用同一个裁决服务：重复裁决返回终态而非 404，
+    // 重复 approve 不会执行第二次；approve 后才调用唯一执行入口。
+    match super::command_submission::decide_approval(&state, &id, &body.action, None).await {
+        Ok(decision) => {
+            if decision.status == "approved" {
+                // 保持既有 SuccessResponse 响应体，iOS / Watch 无需改解析；
+                // `conversationId` 是额外的兼容字段（Watch 语音路径靠它对齐对话页）。
+                let mut payload = serde_json::to_value(SuccessResponse {
+                    success: true,
+                    default_agent: None,
+                    session_id: decision.conversation_id.clone(),
+                    status: Some("queued".to_string()),
+                    command_id: decision.command_id.clone(),
+                    error: None,
+                })
+                .unwrap_or_else(|_| serde_json::json!({ "success": true }));
+                if let Some(conv) = decision.conversation_id.as_deref() {
+                    if !conv.is_empty() {
+                        payload["conversationId"] = serde_json::json!(conv);
+                    }
+                }
+                Json(payload).into_response()
+            } else {
+                Json(serde_json::json!({
+                    "success": true,
+                    "status": decision.status,
+                    "commandId": decision.command_id,
+                    "conversationId": decision.conversation_id,
+                    "error": decision.error,
+                }))
+                .into_response()
+            }
+        }
+        Err(StatusCode::NOT_FOUND) => json_response(
             404,
             serde_json::json!({ "success": false, "error": "unknown or expired approval" }),
-        );
-    };
-
-    match resolution.action.as_str() {
-        "deny" => {
-            // 拒绝也要留痕（与 macOS ConversationCommandService.decide 一致）：
-            // 否则手机端那条消息在转录里彻底消失，用户以为没发出去。
-            if let Some(conv_id) = &resolution.conversation_id {
-                command_runner::append_to_conversation(
-                    &state,
-                    conv_id,
-                    "system",
-                    "Command denied by user.",
-                    None,
-                    None,
-                )
-                .await;
-            }
-            let mut payload = serde_json::json!({ "success": true, "status": "denied" });
-            // 拒绝也回传归属：手机端（尤其 Watch 来源）用它把回执对到正确的对话页。
-            if let Some(conv) = resolution.conversation_id.as_deref() {
-                if !conv.is_empty() {
-                    payload["conversationId"] = serde_json::json!(conv);
-                }
-            }
-            json_response(200, payload)
-        }
-        "approve" | "always_approve" => {
-            let Some(text) = resolution.text else {
-                // 记录「批准了但没正文」，否则关掉弹窗的客户端只会看到 404。
-                state
-                    .approval
-                    .mark_failed(&id, "approval has no command text");
-                return json_response(
-                    409,
-                    serde_json::json!({
-                        "success": false,
-                        "error": "approval has no command text"
-                    }),
-                );
-            };
-            // 复用与 message 相同的执行路径，保证回显与响应一致。
-            // 批准后回**提交时所属的对话**执行（pending 记住了归属，
-            // 与 macOS ConversationCommandService.decide 一致）；
-            // 缺省（旧 pending / 桌面路径）回落 active 对话。
-            match submit_command(&state, &text, resolution.conversation_id.as_deref(), None, None, None)
-                .await
-            {
-                Ok(response) => {
-                    // 这条命令实际落入的对话：pending 记住了归属；缺省时用执行层
-                    // 解析出来的 sessionId（Windows 上它就是对话 id）。
-                    let conversation = resolution
-                        .conversation_id
-                        .as_deref()
-                        .or(response.session_id.as_deref());
-                    // 🚨 关联的唯一权威来源：审批 id → 实际执行的 commandId。
-                    // 手机端关掉确认弹窗后靠它继续轮询，不再猜"对话里最新的 commandId"。
-                    if let Some(command_id) = response.command_id.as_deref() {
-                        state.approval.attach_command(&id, command_id, conversation);
-                    }
-                    // 回传 conversationId：手机端（尤其 Watch 语音路径）可能根本没传，
-                    // 缺了它 Watch 的完成回执会对不上对话页。
-                    let mut payload = serde_json::to_value(&response)
-                        .unwrap_or_else(|_| serde_json::json!({ "success": true }));
-                    if let Some(conv) = conversation {
-                        if !conv.is_empty() {
-                            payload["conversationId"] = serde_json::json!(conv);
-                        }
-                    }
-                    Json(payload).into_response()
-                }
-                Err(status) => {
-                    state.approval.mark_failed(
-                        &id,
-                        &format!("submit failed (HTTP {})", status.as_u16()),
-                    );
-                    json_response(
-                        status.as_u16(),
-                        serde_json::json!({
-                            "success": false,
-                            "error": format!("submit failed (HTTP {})", status.as_u16())
-                        }),
-                    )
-                }
-            }
-        }
-        _ => json_response(
-            400,
-            serde_json::json!({ "success": false, "error": "unknown action" }),
+        ),
+        Err(StatusCode::CONFLICT) => json_response(
+            409,
+            serde_json::json!({ "success": false, "error": "approval has no command text" }),
+        ),
+        Err(status) => json_response(
+            status.as_u16(),
+            serde_json::json!({
+                "success": false,
+                "error": format!("submit failed (HTTP {})", status.as_u16())
+            }),
         ),
     }
 }
@@ -1265,6 +1245,7 @@ async fn handle_decide_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::approval_gate::ApprovalOutcomeStatus;
     use crate::services::agent_discovery::AgentEntry;
     use crate::services::terminal_state::TerminalManager;
     use std::io::{Read, Write};
@@ -3231,4 +3212,194 @@ mod tests {
         );
         assert_eq!(code, 401);
     }
+    // ─── P1.1 审批完整性：所有入口同一门卫，pending 不落地执行 ────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_safe_danger_via_http_pends_without_command() {
+        let srv = spawn_server().await;
+        let body = r#"{"text":"sudo rm -rf /tmp/x","commandId":"idem_pending_1"}"#;
+        let (code, v) = post(srv.port, "/api/message", body);
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "pending_approval");
+        let id = v["approval"]["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("apv_"));
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 0,
+            "pending 阶段不得出现任何 CommandStore 记录");
+
+        // 同幂等键重放 → 同一条审批，不新建第二条、不执行。
+        let (_, replay) = post(srv.port, "/api/message", body);
+        assert_eq!(replay["status"], "pending_approval");
+        assert_eq!(replay["approval"]["id"], id);
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 0);
+        assert_eq!(srv.state.approval.pending_approvals().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_desktop_entry_uses_same_gate_and_never_submits_while_pending() {
+        let srv = spawn_server().await;
+        let conv = srv.state.conversations.create("opencode");
+        let outcome = super::super::command_submission::submit_with_approval(
+            &srv.state,
+            "sudo rm -rf /tmp/x",
+            Some(&conv.id),
+            ApprovalMode::Safe,
+            Some("desktop"),
+            None,
+        )
+        .await
+        .expect("桌面入口应返回 typed 结果");
+        match outcome {
+            super::super::command_submission::SubmitOutcome::PendingApproval {
+                approval_id, conversation_id, ..
+            } => {
+                assert!(approval_id.starts_with("apv_"));
+                assert_eq!(conversation_id.as_deref(), Some(conv.id.as_str()));
+            }
+            other => panic!("桌面入口必须挂起危险命令，实际：{other:?}"),
+        }
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_desktop_entry_mode_matrix() {
+        // 同一桌面入口的四档语义：safe 普通放行 / askAll 任何命令挂起 / auto 放行。
+        let srv = spawn_server().await;
+        let conv = srv.state.conversations.create("opencode");
+
+        let plain = super::super::command_submission::submit_with_approval(
+            &srv.state, "echo hello", Some(&conv.id), ApprovalMode::Safe,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(plain, super::super::command_submission::SubmitOutcome::Submitted { .. }));
+
+        let asked = super::super::command_submission::submit_with_approval(
+            &srv.state, "echo hello", Some(&conv.id), ApprovalMode::AskAll,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(asked, super::super::command_submission::SubmitOutcome::PendingApproval { .. }));
+
+        let auto = super::super::command_submission::submit_with_approval(
+            &srv.state, "sudo reboot", Some(&conv.id), ApprovalMode::Auto,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(auto, super::super::command_submission::SubmitOutcome::Submitted { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_approve_executes_once_and_repeat_is_noop() {
+        let srv = spawn_server().await;
+        srv.state.approval.set_mode(ApprovalMode::AskAll);
+        let (_, v) = post(
+            srv.port,
+            "/api/message",
+            r#"{"text":"echo hello","commandId":"idem_exec_1"}"#,
+        );
+        let id = v["approval"]["id"].as_str().unwrap().to_string();
+        let (code, approve) = post(
+            srv.port,
+            &format!("/api/approvals/{id}"),
+            r#"{"action":"approve"}"#,
+        );
+        assert_eq!(code, 200);
+        let command_id = approve["commandId"].as_str().unwrap().to_string();
+        assert!(command_id.starts_with("cmd_"));
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 1);
+
+        // 重复 approve 返回同一终态，绝不执行第二次。
+        let (_, repeat) = post(
+            srv.port,
+            &format!("/api/approvals/{id}"),
+            r#"{"action":"approve"}"#,
+        );
+        assert_eq!(repeat["commandId"], command_id, "重复裁决必须返回同一条命令");
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_deny_never_creates_command() {
+        let srv = spawn_server().await;
+        srv.state.approval.set_mode(ApprovalMode::AskAll);
+        let (_, v) = post(srv.port, "/api/message", r#"{"text":"echo hello"}"#);
+        let id = v["approval"]["id"].as_str().unwrap();
+        let (code, denied) = post(
+            srv.port,
+            &format!("/api/approvals/{id}"),
+            r#"{"action":"deny"}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(denied["status"], "denied");
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_expired_never_executes() {
+        let mut state = test_state();
+        state.approval = std::sync::Arc::new(ApprovalGate::with_ttl(
+            approval_test_path(),
+            -1,
+        ));
+        let outcome = super::super::command_submission::submit_with_approval(
+            &state,
+            "sudo reboot",
+            None,
+            ApprovalMode::Safe,
+            Some("desktop"),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = match outcome {
+            super::super::command_submission::SubmitOutcome::PendingApproval { approval_id, .. } => approval_id,
+            other => panic!("期望 pending，实际 {other:?}"),
+        };
+        let late = super::super::command_submission::decide_approval(
+            &state, &id, "approve", None
+        )
+        .await
+        .expect("重复裁决应返回终态而不是报错");
+        assert_eq!(late.status, "expired");
+        assert!(late.command_id.is_none());
+        assert_eq!(state.command_store.commands.read().await.len(), 0);
+        assert_eq!(
+            super::super::command_submission::outcome_status(&state, &id),
+            Some(ApprovalOutcomeStatus::Expired)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_auto_mode_allows_dangerous_command() {
+        let srv = spawn_server().await;
+        srv.state.approval.set_mode(ApprovalMode::Auto);
+        let (code, v) = post(srv.port, "/api/message", r#"{"text":"sudo reboot"}"#);
+        assert_eq!(code, 200);
+        assert!(v["commandId"].as_str().unwrap().starts_with("cmd_"));
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_ask_all_pends_plain_command() {
+        let srv = spawn_server().await;
+        srv.state.approval.set_mode(ApprovalMode::AskAll);
+        let (code, v) = post(srv.port, "/api/message", r#"{"text":"echo hello"}"#);
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "pending_approval");
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_replayed_command_id_after_approve_is_not_submitted_twice() {
+        let srv = spawn_server().await;
+        srv.state.approval.set_mode(ApprovalMode::AskAll);
+        let body = r#"{"text":"echo hello","commandId":"idem_replay_2"}"#;
+        let (_, first) = post(srv.port, "/api/message", body);
+        let id = first["approval"]["id"].as_str().unwrap().to_string();
+        let (_, approved) = post(srv.port, &format!("/api/approvals/{id}"), r#"{"action":"approve"}"#);
+        let command_id = approved["commandId"].as_str().unwrap().to_string();
+
+        let (_, replay) = post(srv.port, "/api/message", body);
+        assert_eq!(replay["commandId"], command_id);
+        assert_eq!(srv.state.command_store.commands.read().await.len(), 1,
+            "重放不得产生第二条执行命令");
+    }
 }
+

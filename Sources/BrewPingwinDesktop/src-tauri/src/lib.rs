@@ -378,7 +378,7 @@ async fn send_command(
     // 已有对话的改档位走 `set_conversation_approval_mode`。
     approval_mode: Option<String>,
     app: tauri::AppHandle,
-) -> Result<String, String> {
+) -> Result<services::command_submission::SubmitOutcome, String> {
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("text is empty".to_string());
@@ -423,19 +423,48 @@ async fn send_command(
         }
     };
 
-    match services::http_server::submit_command(
+    // 🚨 桌面入口与 HTTP 入口共用同一审批服务：safe 命中危险 / askAll 一律 pending，
+    // 未批准前不创建 commandId、不注册 CommandStore、不 spawn 子进程。
+    let mode = services::command_submission::effective_mode(&core.state, Some(&conv_id));
+    services::command_submission::submit_with_approval(
         &core.state,
         &text,
         Some(&conv_id),
-        None,
+        mode,
         Some("desktop"),
         None,
     )
     .await
-    {
-        Ok(_) => Ok(conv_id),
-        Err(status) => Err(format!("submit failed (HTTP {})", status.as_u16())),
-    }
+    .map_err(|status| format!("submit failed (HTTP {})", status.as_u16()))
+}
+
+/// `get_approval_status` —— 桌面审批卡片轮询用：收敛 iPhone / Watch 的跨端裁决。
+#[tauri::command]
+async fn get_approval_status(
+    core: tauri::State<'_, DesktopCore>,
+    id: String,
+) -> Result<Option<services::command_submission::ApprovalDecision>, String> {
+    Ok(services::command_submission::approval_status(&core.state, &id))
+}
+
+/// `get_pending_approvals` —— 桌面当前全部待确认命令。
+#[tauri::command]
+async fn get_pending_approvals(
+    core: tauri::State<'_, DesktopCore>,
+) -> Result<Vec<services::approval_gate::PendingApproval>, String> {
+    Ok(core.state.approval.pending_approvals())
+}
+
+/// `decide_approval` —— 审批裁决统一入口（桌面 UI 不直接启动 Agent）。
+#[tauri::command]
+async fn decide_approval(
+    core: tauri::State<'_, DesktopCore>,
+    id: String,
+    action: String,
+) -> Result<services::command_submission::ApprovalDecision, String> {
+    services::command_submission::decide_approval(&core.state, &id, &action, Some("desktop"))
+        .await
+        .map_err(|status| format!("decide failed (HTTP {})", status.as_u16()))
 }
 
 /// Clear the terminal output for an agent.
@@ -1553,6 +1582,9 @@ pub fn run() {
             regenerate_pairing_code,
             get_approval_mode,
             set_approval_mode,
+            get_approval_status,
+            get_pending_approvals,
+            decide_approval,
             get_terminal_state,
             get_active_agent_id,
             switch_active_agent,

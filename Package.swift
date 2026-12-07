@@ -12,7 +12,13 @@ let package = Package(
         .target(
             name: "BrewPingCore",
             path: "Sources",
-            exclude: ["BrewPing", "BrewPingDesktop"]
+            // 🚨 必须排除 BrewPingwinDesktop：它是 Tauri/Rust + TS 工程，不是 Swift 源码。
+            //    一旦本机跑过 `cargo build`，`src-tauri/target/` 里会出现构建产物里的
+            //    `.c` 文件（ring / objc2-exception-helper 的 flag_check.c），SwiftPM 会把
+            //    Sources 判定为「混合语言 target」并直接失败：
+            //      error: target at '.../Sources' contains mixed language source files
+            //    表现为 `swift build` / `swift test` 连规划阶段都过不去（CI 干净检出不会触发）。
+            exclude: ["BrewPing", "BrewPingDesktop", "BrewPingwinDesktop"]
         ),
         // 现有 CLI（brewping start/status/send/stop/attach）
         .executableTarget(
