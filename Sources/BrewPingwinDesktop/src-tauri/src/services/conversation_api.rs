@@ -129,6 +129,7 @@ pub async fn handle_create_conversation(
                 approval_id,
                 text,
                 reasons,
+                created_at,
                 expires_at,
                 ..
             }) => {
@@ -136,7 +137,9 @@ pub async fn handle_create_conversation(
                     id: approval_id,
                     text,
                     reasons,
-                    created_at: chrono::Utc::now(),
+                    created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
+                        .map(|d| d.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now()),
                     expires_at: chrono::DateTime::parse_from_rfc3339(&expires_at)
                         .map(|d| d.with_timezone(&chrono::Utc))
                         .unwrap_or_else(|_| chrono::Utc::now()),

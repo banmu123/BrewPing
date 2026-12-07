@@ -39,6 +39,8 @@ pub enum SubmitOutcome {
         conversation_id: Option<String>,
         text: String,
         reasons: Vec<DangerHit>,
+        #[serde(rename = "createdAt")]
+        created_at: String,
         #[serde(rename = "expiresAt")]
         expires_at: String,
     },
@@ -86,6 +88,10 @@ fn approval_to_outcome(approval: &PendingApproval) -> SubmitOutcome {
         conversation_id: approval.conversation_id.clone(),
         text: approval.text.clone(),
         reasons: approval.reasons.clone(),
+        created_at: approval.created_at.to_rfc3339_opts(
+            chrono::SecondsFormat::Secs,
+            true,
+        ),
         expires_at: approval.expires_at.to_rfc3339_opts(
             chrono::SecondsFormat::Secs,
             true,

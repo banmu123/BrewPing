@@ -731,11 +731,15 @@ async fn handle_send_message(
     .await
     {
         Ok(super::command_submission::SubmitOutcome::Submitted {
-            command_id, status, ..
+            conversation_id,
+            command_id,
+            status,
         }) => Json(SuccessResponse {
             success: true,
             default_agent: None,
-            session_id: body.conversation_id.clone(),
+            // 必须用执行层解析出的真实对话：无 conversationId 时后端会自动新建，
+            // 沿用请求体里的 None 会让 iOS / Watch 拿不到刚创建的对话。
+            session_id: Some(conversation_id),
             status: Some(status),
             command_id: Some(command_id),
             error: None,
@@ -746,12 +750,13 @@ async fn handle_send_message(
             conversation_id,
             text,
             reasons,
+            created_at,
             expires_at,
         }) => pending_approval_response(serde_json::json!({
             "id": approval_id,
             "text": text,
             "reasons": reasons,
-            "createdAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "createdAt": created_at,
             "expiresAt": expires_at,
             "conversationId": conversation_id,
         })),
