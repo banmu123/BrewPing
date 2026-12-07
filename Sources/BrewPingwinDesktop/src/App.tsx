@@ -292,6 +292,8 @@ export default function App() {
   /// 审批卡片（P1.1）：pending 阶段只有 awaitingApproval 状态，没有 commandId，
   /// 因此不会显示"思考中"，也不会进入普通命令轮询。
   const [approvalCards, setApprovalCards] = useState<ApprovalCard[]>([]);
+  /// 在途裁决的同步守卫：React state 更新不是同步的，快速双击必须靠 ref 拦住。
+  const decidingApprovalRef = useRef<Set<string>>(new Set());
   const outputRef = useRef<HTMLDivElement>(null);
 
   /// 当前会话 ID 的镜像 ref。
@@ -684,12 +686,17 @@ export default function App() {
   const handleDecideApproval = useCallback(
     (id: string, action: ApprovalAction) => {
       const card = approvalCards.find((c) => c.approvalId === id);
-      if (!card || !isAwaiting(card) || card.deciding) return;
+      if (!card || !isAwaiting(card) || card.deciding || decidingApprovalRef.current.has(id)) {
+        return;
+      }
+      decidingApprovalRef.current.add(id);
       setApprovalCards((prev) =>
         prev.map((c) => (c.approvalId === id ? markDeciding(c, true) : c)),
       );
-      void decideCard(markDeciding(card, true), action, decideApproval).then(
-        (decided) => {
+      // 传原始 card：decideCard 自己会置 deciding 并调用后端；
+      // 传已标 deciding 的卡片会被守卫直接返回，按钮就永远不生效。
+      void decideCard(card, action, decideApproval)
+        .then((decided) => {
           setApprovalCards((prev) =>
             prev.map((c) => (c.approvalId === id ? decided : c)),
           );
@@ -704,8 +711,10 @@ export default function App() {
               void getConversation(decided.conversationId).then(setActiveConv);
             }
           }
-        },
-      );
+        })
+        .finally(() => {
+          decidingApprovalRef.current.delete(id);
+        });
     },
     [approvalCards, refreshConversations, refreshTerminal, updateActiveConvId],
   );
