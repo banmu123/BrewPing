@@ -12,13 +12,20 @@ import {
   canEnterRunning,
   cardFromSubmit,
   decideCard,
+  isApprovedAwaitingCommand,
   isAwaiting,
   isTerminal,
   markDeciding,
+  mergePending,
+  needsStatusPolling,
   type ApprovalAction,
   type ApprovalCard,
 } from './state.ts';
-import type { ApprovalDecisionDTO, PendingSubmitOutcome } from '../api/types.ts';
+import type {
+  ApprovalDecisionDTO,
+  PendingApprovalDTO,
+  PendingSubmitOutcome,
+} from '../api/types.ts';
 
 function pending(): PendingSubmitOutcome {
   return {
@@ -133,4 +140,100 @@ test('未知 approvalId 的快照不影响其他卡片', () => {
   const other: ApprovalDecisionDTO = { ...decision('denied'), approvalId: 'apv_other' };
   const cards = applySnapshot([card], other);
   assert.equal(cards[0], card);
+});
+
+
+// ─── P1.1.1-A：后端 pending 列表恢复 ───────────────────────────────────────
+
+function pendingDTO(approvalId: string, text = 'sudo reboot'): PendingApprovalDTO {
+  return {
+    approvalId,
+    conversationId: 'conv_1',
+    text,
+    reasons: [{ code: 'sudo', detail: 'sudo' }],
+    expiresAt: '2026-12-07T12:00:00Z',
+  };
+}
+
+test('本地无卡片时，后端返回的 pending 也能生成卡片', () => {
+  const cards = mergePending([], [pendingDTO('apv_phone_1')]);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].approvalId, 'apv_phone_1');
+  assert.equal(cards[0].status, 'awaitingApproval');
+  assert.equal(cards[0].commandId, null);
+});
+
+test('后端连续返回同一个 approvalId 不产生重复卡片', () => {
+  const once = mergePending([], [pendingDTO('apv_dup')]);
+  const twice = mergePending(once, [pendingDTO('apv_dup')]);
+  assert.equal(twice.length, 1);
+  assert.equal(twice, once, '无新增时保持原引用，避免无意义重渲染');
+});
+
+test('两条不同 pending 都能展示', () => {
+  const cards = mergePending([], [pendingDTO('apv_a'), pendingDTO('apv_b')]);
+  assert.deepEqual(cards.map((c) => c.approvalId).sort(), ['apv_a', 'apv_b']);
+});
+
+test('合并列表不会覆盖在途裁决中的卡片状态', () => {
+  const deciding = markDeciding(cardFromSubmit(pending()), true);
+  const merged = mergePending([deciding], [pendingDTO('apv_1')]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].deciding, true, '列表刷新不得解除在途态');
+
+  const refreshed = applyDecision(merged[0], decision('pending'));
+  assert.equal(refreshed.deciding, true, 'pending 快照同样不得清掉在途标记');
+  assert.equal(refreshed.status, 'awaitingApproval');
+});
+
+// ─── P1.1.1-B：approved 但 commandId 尚未返回 ──────────────────────────────
+
+test('approved + commandId=null 保留为中间态，不删除、不再显示审批按钮', () => {
+  const card = applyDecision(cardFromSubmit(pending()), decision('approved', null));
+  assert.equal(card.status, 'approvedAwaitingCommand');
+  assert.equal(card.commandId, null);
+  assert.equal(isTerminal(card), false, '没有 commandId 不能当终态删除');
+  assert.equal(isAwaiting(card), false, '不能再次显示允许/拒绝按钮');
+  assert.equal(isApprovedAwaitingCommand(card), true);
+  assert.equal(needsStatusPolling(card), true, '必须继续轮询等待关联');
+  assert.equal(canEnterRunning(card), false);
+});
+
+test('随后拿到真实 commandId 时更新同一张卡片并进入执行态', () => {
+  const waiting = applyDecision(cardFromSubmit(pending()), decision('approved', null));
+  const linked = applyDecision(waiting, decision('approved', 'cmd_late_ok'));
+  assert.equal(linked.approvalId, waiting.approvalId);
+  assert.equal(linked.status, 'approved');
+  assert.equal(linked.commandId, 'cmd_late_ok');
+  assert.equal(isTerminal(linked), true);
+  assert.equal(canEnterRunning(linked), true);
+});
+
+test('approved 中间态不会再次触发 approve 请求', async () => {
+  const waiting = applyDecision(cardFromSubmit(pending()), decision('approved', null));
+  let calls = 0;
+  const result = await decideCard(waiting, 'approve', () => {
+    calls += 1;
+    return Promise.resolve(decision('approved', 'cmd_should_not_happen'));
+  });
+  assert.equal(calls, 0, '已批准的命令不得再次裁决 / 再次执行');
+  assert.equal(result, waiting);
+});
+
+test('迟到的 pending 快照不能把已批准（含中间态）回退成 awaiting', () => {
+  const waiting = applyDecision(cardFromSubmit(pending()), decision('approved', null));
+  const latePending = applyDecision(waiting, decision('pending'));
+  assert.equal(latePending, waiting);
+  assert.equal(latePending.status, 'approvedAwaitingCommand');
+
+  const denied = applyDecision(cardFromSubmit(pending()), decision('denied'));
+  assert.equal(applyDecision(denied, decision('pending')), denied);
+});
+
+test('denied / expired / failed 不会被旧 pending 快照覆盖', () => {
+  for (const status of ['denied', 'expired', 'failed'] as const) {
+    const terminal = applyDecision(cardFromSubmit(pending()), decision(status));
+    assert.equal(applyDecision(terminal, decision('pending')), terminal);
+    assert.equal(isTerminal(terminal), true);
+  }
 });

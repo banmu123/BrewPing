@@ -34,6 +34,7 @@ import {
   regeneratePairingCode,
   getApprovalMode,
   getApprovalStatus,
+  getPendingApprovals,
   decideApproval,
   sendCommand,
   clearTerminal,
@@ -67,8 +68,11 @@ import {
   cardFromSubmit,
   decideCard,
   isAwaiting,
+  isStickyFailure,
   isTerminal,
   markDeciding,
+  mergePending,
+  needsStatusPolling,
   type ApprovalAction,
   type ApprovalCard,
 } from "./approval/state";
@@ -294,7 +298,14 @@ export default function App() {
   const [approvalCards, setApprovalCards] = useState<ApprovalCard[]>([]);
   /// 在途裁决的同步守卫：React state 更新不是同步的，快速双击必须靠 ref 拦住。
   const decidingApprovalRef = useRef<Set<string>>(new Set());
+  /// 审批卡片的同步镜像。轮询回调必须是稳定引用（否则初始化 effect 会随卡片变化重跑），
+  /// 所以读取当前卡片走 ref，不把 approvalCards 塞进 useCallback 依赖。
+  const approvalCardsRef = useRef<ApprovalCard[]>([]);
   const outputRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    approvalCardsRef.current = approvalCards;
+  }, [approvalCards]);
 
   /// 当前会话 ID 的镜像 ref。
   ///
@@ -362,39 +373,49 @@ export default function App() {
     }
   }, []);
 
-  /// 审批卡片快照轮询：iPhone / Watch 先裁决时桌面立即收敛，
-  /// 终态卡片从列表移除（状态由后端 outcome 与对话转录承载）。
+  /// 审批同步：**后端 pending 列表** + 本地卡片快照两条来源。
+  ///
+  /// 1. `getPendingApprovals()` 补齐手机 / Watch 通过 HTTP 创建的 pending ——
+  ///    这些命令不在桌面本地状态里，只查本地卡片永远看不到。
+  /// 2. 本地卡片（等待裁决 / 已批准待关联）逐条查快照，把 `approved + null`
+  ///    继续推进到 `approved + commandId`。
+  /// 3. 任一请求失败都只跳过该来源，绝不清空或覆盖已有卡片。
   const refreshApprovalCards = useCallback(async () => {
-    const pendingCards = approvalCards;
-    if (pendingCards.length === 0) return;
-    const resolved = await Promise.all(
-      pendingCards.map(async (card) => {
-        if (!isAwaiting(card)) return null;
-        try {
-          return await getApprovalStatus(card.approvalId);
-        } catch {
-          return null;
-        }
-      }),
-    );
-    let changed = false;
-    const next = pendingCards
-      .map((card) => {
-        const snapshot = resolved.find((d) => d?.approvalId === card.approvalId);
-        if (!snapshot) return card;
-        const updated = applyDecision(card, snapshot);
-        if (updated !== card) changed = true;
-        return updated;
-      })
-      .filter((card) => {
-        if (isTerminal(card)) {
-          changed = true;
-          return false;
-        }
-        return true;
-      });
-    if (changed) setApprovalCards(next);
-  }, [approvalCards]);
+    const local = approvalCardsRef.current;
+    const [serverPending, snapshots] = await Promise.all([
+      getPendingApprovals().catch(() => null),
+      Promise.all(
+        local
+          .filter(needsStatusPolling)
+          .map(async (card) => {
+            try {
+              return await getApprovalStatus(card.approvalId);
+            } catch {
+              return null;
+            }
+          }),
+      ),
+    ]);
+
+    setApprovalCards((prev) => {
+      let next = serverPending ? mergePending(prev, serverPending) : prev;
+      let changed = next !== prev;
+      for (const snapshot of snapshots) {
+        if (!snapshot) continue;
+        next = next.map((card) => {
+          if (card.approvalId !== snapshot.approvalId) return card;
+          const updated = applyDecision(card, snapshot);
+          if (updated !== card) changed = true;
+          return updated;
+        });
+      }
+      // 失败终态留痕后移除；approvedAwaitingCommand 与 approved(有 commandId)
+      // 都保留到副作用 effect 消费（后者需要切对话并刷新转录）。
+      const filtered = next.filter((card) => !isStickyFailure(card));
+      if (filtered.length !== next.length) changed = true;
+      return changed ? filtered : prev;
+    });
+  }, []);
 
   /// 当前对话的完整转录（按 id 拉取，事件与轮询共用）。
   const fetchConversation = useCallback(async (id: string) => {
@@ -422,6 +443,27 @@ export default function App() {
     }
   }, []);
 
+  /// 已批准且拿到真实 commandId 的卡片：从列表移除，并切到所属对话刷新转录。
+  ///
+  /// 为什么放在 effect 而不是刷新回调里：卡片状态必须由 setState updater 收敛
+  /// （避免覆盖在途裁决），而切对话 / 拉转录是副作用，不能写在 updater 内。
+  useEffect(() => {
+    const linked = approvalCards.filter(
+      (card) => card.status === "approved" && !!card.commandId,
+    );
+    if (linked.length === 0) return;
+    setApprovalCards((prev) =>
+      prev.filter((card) => !(card.status === "approved" && !!card.commandId)),
+    );
+    const convId = linked.find((card) => card.conversationId)?.conversationId;
+    if (convId) {
+      updateActiveConvId(convId);
+      void refreshConversations();
+      void fetchConversation(convId);
+      void refreshTerminal();
+    }
+  }, [approvalCards, fetchConversation, refreshConversations, refreshTerminal, updateActiveConvId]);
+
   // Initial load
   useEffect(() => {
     const init = async () => {
@@ -431,6 +473,9 @@ export default function App() {
         refreshSecurity(),
         refreshConversations(),
       ]);
+      // 启动时补一次后端待审批列表：手机 / Watch 在桌面启动前创建的 pending
+      // 只存在于 Rust 队列里，不主动拉就永远不会出现在桌面 UI。
+      await refreshApprovalCards();
       // 启动时从后端取回 active 对话（重启恢复）
       try {
         const st = await getStatus();
@@ -444,7 +489,7 @@ export default function App() {
       setLoading(false);
     };
     void init();
-  }, [refreshStatus, refreshTerminal, refreshSecurity, refreshConversations, fetchConversation, updateActiveConvId]);
+  }, [refreshStatus, refreshTerminal, refreshSecurity, refreshConversations, refreshApprovalCards, fetchConversation, updateActiveConvId]);
 
   // Poll: status/security 5s；终端 2s（事件为主，轮询兜底防丢事件）；对话列表 5s
   useEffect(() => {

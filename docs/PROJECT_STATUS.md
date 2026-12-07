@@ -76,8 +76,8 @@ Unit tests live next to the code they cover and run **without a device or emulat
 | Suite | Where | Count (methods) | How to run |
 |---|---|---|---|
 | Swift core | `Tests/BrewPingCoreTests/` | **194** | `swift test` (macOS) |
-| Windows desktop (Rust) | `Sources/BrewPingwinDesktop/src-tauri` | **341** | `cargo test --locked` |
-| Windows desktop (frontend) | `Sources/BrewPingwinDesktop/src/approval` | **7** | `npm test` |
+| Windows desktop (Rust) | `Sources/BrewPingwinDesktop/src-tauri` | **343** | `cargo test --locked` |
+| Windows desktop (frontend) | `Sources/BrewPingwinDesktop/src/approval` | **16** | `npm test` |
 | Android (`:core` + `:app`) | `Android/core/src/test`, `Android/app/src/test` | **109** | `cd Android && ./gradlew test` |
 
 CI — [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — runs on every push and PR, plus a

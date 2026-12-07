@@ -277,15 +277,20 @@ function ApprovalCardView({
   onDecide?: (id: string, action: ApprovalAction) => void;
 }) {
   const awaiting = card.status === "awaitingApproval" || card.status === "pending";
+  const linking = card.status === "approvedAwaitingCommand";
+  const waitMs = linking && card.approvedAtMs ? Date.now() - card.approvedAtMs : 0;
+  const waitSeconds = Math.max(0, Math.floor(waitMs / 1000));
   const title = awaiting
     ? zh ? "命令需要确认" : "Command needs approval"
-    : card.status === "approved"
-      ? zh ? "已批准" : "Approved"
-      : card.status === "denied"
-        ? zh ? "已拒绝" : "Denied"
-        : card.status === "expired"
-          ? zh ? "已过期" : "Expired"
-          : zh ? "执行失败" : "Failed";
+    : linking
+      ? zh ? "已批准，正在关联执行任务" : "Approved — linking execution task"
+      : card.status === "approved"
+        ? zh ? "已批准" : "Approved"
+        : card.status === "denied"
+          ? zh ? "已拒绝" : "Denied"
+          : card.status === "expired"
+            ? zh ? "已过期" : "Expired"
+            : zh ? "执行失败" : "Failed";
 
   return (
     <div className={CONVERSATION_CONTENT_WIDTH_CLASS}>
@@ -344,6 +349,16 @@ function ApprovalCardView({
             <span className="ml-auto text-[10px] text-muted-foreground">
               {new Date(card.expiresAt).toLocaleTimeString()}
             </span>
+          </div>
+        ) : linking ? (
+          // 关联窗口通常只有毫秒级；超过 5 秒给出可诊断耗时，不静默丢弃、也不提示重发。
+          <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+            <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-warning" />
+            <span>
+              {zh ? "等待执行任务关联" : "Waiting for execution task"}
+              {waitSeconds >= 5 ? ` · ${waitSeconds}s` : ""}
+            </span>
+            <span className="font-mono">{card.approvalId}</span>
           </div>
         ) : (
           card.commandId && (

@@ -966,6 +966,55 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    // P1.1.1-B  snapshot 必须能表达「已批准但 commandId 还没关联」的中间态，
+    //            并在 attach 后返回同一 approvalId 与真实 commandId。
+    #[test]
+    fn snapshot_reports_approved_without_then_with_command_id() {
+        let (g, path) = gate("outcome-approve-window");
+        let id = match g.check("rm -rf /tmp/x") {
+            Decision::Pending(a) => a.id,
+            Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
+        };
+        g.decide(&id, "approve").expect("approve 应有决议");
+
+        match g.snapshot(&id) {
+            ApprovalSnapshot::Resolved(outcome) => {
+                assert_eq!(outcome.status, ApprovalOutcomeStatus::Approved);
+                assert!(outcome.command_id.is_none(), "关联前 snapshot 必须是 approved + null");
+            }
+            _ => panic!("批准后 snapshot 必须返回终态"),
+        }
+
+        g.attach_command(&id, "cmd_window", Some("conv_7"));
+        match g.snapshot(&id) {
+            ApprovalSnapshot::Resolved(outcome) => {
+                assert_eq!(outcome.approval_id, id);
+                assert_eq!(outcome.status, ApprovalOutcomeStatus::Approved);
+                assert_eq!(outcome.command_id.as_deref(), Some("cmd_window"));
+            }
+            _ => panic!("attach 后 snapshot 必须仍返回同一审批"),
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    // P1.1.1-B  拒绝是粘性终态：同一 approvalId 不能再被批准。
+    #[test]
+    fn denied_approval_cannot_be_approved_again() {
+        let (g, path) = gate("outcome-deny-sticky");
+        let id = match g.check("git reset --hard HEAD~2") {
+            Decision::Pending(a) => a.id,
+            Decision::Allow => panic!("应挂起"),
+            Decision::AlreadyResolved(_) => panic!("check/check_with 不应返回终态"),
+        };
+        g.decide(&id, "deny").expect("deny 应有决议");
+        assert!(g.decide(&id, "approve").is_none(), "已拒绝的审批不能再批准");
+        let outcome = g.outcome(&id).expect("拒绝终态必须保留");
+        assert_eq!(outcome.status, ApprovalOutcomeStatus::Denied);
+        assert!(outcome.command_id.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
     // TC-AG-18  拒绝 → denied，且绝不带 commandId
     #[test]
     fn deny_records_denied_outcome() {
