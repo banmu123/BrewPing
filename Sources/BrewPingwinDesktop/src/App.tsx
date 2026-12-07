@@ -33,6 +33,8 @@ import {
   revealPairingCode,
   regeneratePairingCode,
   getApprovalMode,
+  getApprovalStatus,
+  decideApproval,
   sendCommand,
   clearTerminal,
   getAgentModels,
@@ -59,6 +61,17 @@ import type {
   ConversationSummary,
   ConversationDelta,
 } from "./api/types";
+import {
+  applyDecision,
+  canEnterRunning,
+  cardFromSubmit,
+  decideCard,
+  isAwaiting,
+  isTerminal,
+  markDeciding,
+  type ApprovalAction,
+  type ApprovalCard,
+} from "./approval/state";
 import { Button } from "./components/ui/button";
 import { ChatView, fromTranscript } from "./components/chat/chat-view";
 import { ComposerDropdown } from "./components/chat/composer-dropdown";
@@ -276,6 +289,9 @@ export default function App() {
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  /// 审批卡片（P1.1）：pending 阶段只有 awaitingApproval 状态，没有 commandId，
+  /// 因此不会显示"思考中"，也不会进入普通命令轮询。
+  const [approvalCards, setApprovalCards] = useState<ApprovalCard[]>([]);
   const outputRef = useRef<HTMLDivElement>(null);
 
   /// 当前会话 ID 的镜像 ref。
@@ -344,6 +360,40 @@ export default function App() {
     }
   }, []);
 
+  /// 审批卡片快照轮询：iPhone / Watch 先裁决时桌面立即收敛，
+  /// 终态卡片从列表移除（状态由后端 outcome 与对话转录承载）。
+  const refreshApprovalCards = useCallback(async () => {
+    const pendingCards = approvalCards;
+    if (pendingCards.length === 0) return;
+    const resolved = await Promise.all(
+      pendingCards.map(async (card) => {
+        if (!isAwaiting(card)) return null;
+        try {
+          return await getApprovalStatus(card.approvalId);
+        } catch {
+          return null;
+        }
+      }),
+    );
+    let changed = false;
+    const next = pendingCards
+      .map((card) => {
+        const snapshot = resolved.find((d) => d?.approvalId === card.approvalId);
+        if (!snapshot) return card;
+        const updated = applyDecision(card, snapshot);
+        if (updated !== card) changed = true;
+        return updated;
+      })
+      .filter((card) => {
+        if (isTerminal(card)) {
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+    if (changed) setApprovalCards(next);
+  }, [approvalCards]);
+
   /// 当前对话的完整转录（按 id 拉取，事件与轮询共用）。
   const fetchConversation = useCallback(async (id: string) => {
     try {
@@ -400,13 +450,14 @@ export default function App() {
       refreshStatus();
       refreshSecurity();
       refreshConversations();
+      void refreshApprovalCards();
     }, 5000);
     const terminalTimer = setInterval(refreshTerminal, 2000);
     return () => {
       clearInterval(timer);
       clearInterval(terminalTimer);
     };
-  }, [refreshStatus, refreshSecurity, refreshTerminal, refreshConversations]);
+  }, [refreshStatus, refreshSecurity, refreshTerminal, refreshConversations, refreshApprovalCards]);
 
   // Listen for backend events (matches macOS reactive updates)
   useEffect(() => {
@@ -587,19 +638,77 @@ export default function App() {
       // 新对话创建即记录「当时的授权档位」：草稿里选的档位随对话固化，
       // 保证每个对话的授权互不影响（不写到全局默认，不影响既有对话）。
       const bindApproval = activeConvId ? undefined : draftApprovalMode;
-      const convId = await sendCommand(text, activeConvId, bindWorkdir, bindApproval);
+      const outcome = await sendCommand(text, activeConvId, bindWorkdir, bindApproval);
+
+      if (outcome.kind === "pendingApproval") {
+        // 🚨 门卫挂起：没有 commandId、没有执行任务。切到该对话展示审批卡片，
+        // 不迁移 run、不显示思考动画、不启动命令轮询。
+        const convId = outcome.conversationId;
+        if (convId) updateActiveConvId(convId);
+        setStreaming(null);
+        setApprovalCards((prev) => [...prev, cardFromSubmit(outcome)]);
+        setDraftWorkdir(undefined);
+        setDraftApprovalMode(null);
+        await refreshConversations();
+        if (convId) setActiveConv(await getConversation(convId));
+        return;
+      }
+
+      if (outcome.kind === "resolved") {
+        // 同幂等键重放返回已有终态：刷新对话即可，绝不重复提交。
+        await refreshConversations();
+        if (outcome.conversationId) {
+          setActiveConv(await getConversation(outcome.conversationId));
+        }
+        return;
+      }
+
+      const convId = outcome.conversationId;
+      if (!convId) {
+        setError("submit returned no conversationId");
+        return;
+      }
       updateActiveConvId(convId);
       setStreaming(null);
       setDraftWorkdir(undefined);
       // 草稿档位随首条消息固化进对话，草稿选择清空（下一个草稿重新跟随全局默认）
       setDraftApprovalMode(null);
       await refreshConversations();
-      const conv = await getConversation(convId);
-      setActiveConv(conv);
-      // 不自动切 dirFilter：发消息只是"切换"当前对话，历史列表保持原视野，
-      // 避免其他目录的对话突然消失（下钻感）。筛选只走右上角目录菜单。
+      setActiveConv(await getConversation(convId));
+      // 不自动切 dirFilter：发消息只是"切换"当前对话，历史列表保持原视野。
       await refreshTerminal();
     });
+
+  /// 审批卡片按钮：唯一入口是后端裁决服务；UI 不启动 Agent。
+  /// 成功后才用返回的真实 commandId 进入普通命令轮询。
+  const handleDecideApproval = useCallback(
+    (id: string, action: ApprovalAction) => {
+      const card = approvalCards.find((c) => c.approvalId === id);
+      if (!card || !isAwaiting(card) || card.deciding) return;
+      setApprovalCards((prev) =>
+        prev.map((c) => (c.approvalId === id ? markDeciding(c, true) : c)),
+      );
+      void decideCard(markDeciding(card, true), action, decideApproval).then(
+        (decided) => {
+          setApprovalCards((prev) =>
+            prev.map((c) => (c.approvalId === id ? decided : c)),
+          );
+          if (canEnterRunning(decided) && decided.conversationId) {
+            updateActiveConvId(decided.conversationId);
+            void refreshConversations();
+            void getConversation(decided.conversationId).then(setActiveConv);
+            void refreshTerminal();
+          } else if (isTerminal(decided)) {
+            void refreshConversations();
+            if (decided.conversationId) {
+              void getConversation(decided.conversationId).then(setActiveConv);
+            }
+          }
+        },
+      );
+    },
+    [approvalCards, refreshConversations, refreshTerminal, updateActiveConvId],
+  );
 
   /// 切换 Agent。
   /// Agent 是**对话级**绑定（创建时固化）：在已有对话里切到别的 Agent 会
@@ -1167,6 +1276,10 @@ export default function App() {
             </div>
             <ChatView
               messages={messages}
+              approvalCards={approvalCards.filter(
+                (card) => card.conversationId === activeConvId,
+              )}
+              onDecideApproval={handleDecideApproval}
               agentName={convAgentName}
               isBusy={isBusy}
               draft={draft}

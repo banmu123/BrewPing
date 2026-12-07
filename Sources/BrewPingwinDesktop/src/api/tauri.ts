@@ -26,6 +26,9 @@ import type {
   CodexProviderEntry,
   PiProvidersInfo,
   PiProviderEntry,
+  CommandSubmitOutcome,
+  ApprovalDecisionDTO,
+  PendingApprovalDTO,
 } from "./types";
 
 /**
@@ -92,7 +95,10 @@ export async function switchActiveAgent(agentId: string): Promise<void> {
 
 /**
  * Send a command to a conversation.
- * `conversationId` 缺省（草稿态）时后端创建新对话并激活；返回对话 ID。
+ * `conversationId` 缺省（草稿态）时后端创建新对话并激活。
+ *
+ * 🚨 返回 typed DTO：`pendingApproval` 表示门卫挂起，**没有 commandId、
+ * 没有执行任务**。调用方必须先展示审批卡片，不能按普通消息处理。
  */
 export async function sendCommand(
   text: string,
@@ -101,13 +107,33 @@ export async function sendCommand(
   workdir?: string | null,
   /** 草稿物化时固化的授权档位（对话级，之后各对话独立）；undefined 不传。 */
   approvalMode?: ApprovalMode | null,
-): Promise<string> {
-  return invoke<string>("send_command", {
+): Promise<CommandSubmitOutcome> {
+  return invoke<CommandSubmitOutcome>("send_command", {
     text,
     conversationId,
     workdir: workdir ?? null,
     approvalMode: approvalMode ?? null,
   });
+}
+
+/// 桌面审批卡片轮询：收敛 iPhone / Watch 已在另一端裁决的审批。
+export async function getApprovalStatus(
+  id: string,
+): Promise<ApprovalDecisionDTO | null> {
+  return invoke<ApprovalDecisionDTO | null>("get_approval_status", { id });
+}
+
+/// 当前全部待确认命令（桌面恢复 / 调试入口）。
+export async function getPendingApprovals(): Promise<PendingApprovalDTO[]> {
+  return invoke<PendingApprovalDTO[]>("get_pending_approvals");
+}
+
+/// 审批裁决统一入口：UI 不直接启动 Agent。
+export async function decideApproval(
+  id: string,
+  action: "approve" | "always_approve" | "deny",
+): Promise<ApprovalDecisionDTO> {
+  return invoke<ApprovalDecisionDTO>("decide_approval", { id, action });
 }
 
 /**

@@ -130,6 +130,17 @@ public final class DesktopAppState: ObservableObject {
     /// 执行侧的失败说明（当前对话）。贴着消息展示（可重试 / 复制），与顶部错误条互补。
     @Published public private(set) var runError: String?
 
+    /// 桌面审批卡片（P1.1，key = approvalID）。与 `runs` 完全分离：
+    /// pending 阶段没有 commandId，不能被当成 queued 命令追踪。
+    @Published public private(set) var approvalCards: [String: DesktopApprovalCard] = [:]
+
+    /// 当前对话的审批卡片（按创建时间稳定排序）。
+    public var currentApprovalCards: [DesktopApprovalCard] {
+        approvalCards.values
+            .filter { $0.conversationID == activeConvId }
+            .sorted { $0.approvalID < $1.approvalID }
+    }
+
     /// 草稿态执行状态的键：新对话在物化前还没有 conversationId。
     static let draftRunKey = "__draft__"
 
@@ -240,6 +251,7 @@ public final class DesktopAppState: ObservableObject {
                 await self.refreshStatus()
                 await self.refreshSecurity()
                 await self.refreshConversations()
+                await self.refreshApprovalStatuses()
             }
         }
         terminalTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -611,26 +623,50 @@ public final class DesktopAppState: ObservableObject {
                 : (draftWorkdir.isUnset ? agentWorkdir : draftWorkdir.value)
             let bindApproval: String? = targetConv != nil ? nil : draftApprovalMode
 
-            let convId = try await DesktopCommands.sendCommand(
+            let result = try await DesktopCommands.sendCommand(
                 text: trimmed,
                 conversationId: targetConv,
                 workdir: bindWorkdir,
                 approvalMode: bindApproval
             )
-            guard !convId.isEmpty else {
-                failRun("command could not be submitted")
-                return
-            }
-            // ② 后端已确认：把执行状态从草稿键迁移到真实对话键（否则切走再切回
-            //    会找不到状态），阶段推进到 queued。
-            updateActiveConvId(convId)
-            migrateRun(to: convId)
+            switch result {
+            case .pendingApproval(let pending):
+                // 🚨 门卫挂起：没有 commandId、没有执行任务。撤销乐观 run，
+                // 建独立审批卡片；绝不 migrateRun + markQueued（那会显示假"思考中"）。
+                runs.removeValue(forKey: Self.draftRunKey)
+                guard let convID = pending.conversationID, !convID.isEmpty else {
+                    failRun("approval has no conversation")
+                    return
+                }
+                approvalCards[pending.approvalID] = DesktopApprovalCard(
+                    approvalID: pending.approvalID,
+                    conversationID: convID,
+                    text: pending.text,
+                    reasons: pending.reasons,
+                    expiresAt: pending.expiresAt
+                )
+                updateActiveConvId(convID)
+                draftWorkdir = .unset
+                draftApprovalMode = nil
+                syncRunTick()
+                await refreshConversations()
+                await fetchConversation(convID)
 
-            draftWorkdir = .unset
-            draftApprovalMode = nil
-            await refreshConversations()
-            await fetchConversation(convId)
-            await refreshTerminal()
+            case .submitted(let convId, _, _):
+                guard !convId.isEmpty else {
+                    failRun("command could not be submitted")
+                    return
+                }
+                // 后端已确认：把执行状态从草稿键迁移到真实对话键，推进到 queued。
+                updateActiveConvId(convId)
+                migrateRun(to: convId)
+
+                draftWorkdir = .unset
+                draftApprovalMode = nil
+                await refreshConversations()
+                await fetchConversation(convId)
+                await refreshTerminal()
+            }
         } catch {
             // ③ 失败：乐观占位就地转为失败态（用户原消息保留，可重试），
             //    同时保留顶部错误条以兼容既有习惯。
@@ -662,6 +698,69 @@ public final class DesktopAppState: ObservableObject {
         runError = message
         error = message
         syncRunTick()
+    }
+
+    // MARK: 审批（P1.1）
+
+    /// 审批卡片按钮的唯一入口。重复点击、迟到响应、另一客户端已裁决都由
+    /// `isAwaiting` + `deciding` + 后端终态三层收敛，不会重复执行。
+    public func decideApproval(id: String, action: String) async {
+        guard var card = approvalCards[id], card.isAwaiting, !card.deciding else { return }
+        card.deciding = true
+        approvalCards[id] = card
+        do {
+            let decision = try await DesktopCommands.decideApproval(id: id, action: action)
+            applyApprovalDecision(decision)
+        } catch {
+            guard var current = approvalCards[id] else { return }
+            current.deciding = false
+            current.error = error.localizedDescription
+            approvalCards[id] = current
+        }
+    }
+
+    /// 轮询收敛：iPhone / Watch 先批准/拒绝、或 TTL 到期时桌面卡片自动结束。
+    public func refreshApprovalStatuses() async {
+        guard !approvalCards.isEmpty else { return }
+        let ids = approvalCards.values.filter { $0.isAwaiting }.map { $0.approvalID }
+        for id in ids {
+            if let decision = DesktopCommands.approvalStatus(id: id) {
+                applyApprovalDecision(decision)
+            }
+        }
+    }
+
+    /// 终态是粘性的：已 denied / expired / failed 的卡片不会被迟到响应改写。
+    private func applyApprovalDecision(_ decision: DesktopApprovalDecision?) {
+        guard let decision, var card = approvalCards[decision.approvalID] else { return }
+        if card.isTerminal { return }
+        card.deciding = false
+        card.status = decision.status
+        card.commandID = decision.commandID
+        card.conversationID = decision.conversationID ?? card.conversationID
+        card.error = decision.error
+        approvalCards[decision.approvalID] = card
+
+        if decision.status == "approved",
+           let commandID = decision.commandID, !commandID.isEmpty,
+           let convID = card.conversationID, !convID.isEmpty {
+            // 🚨 只有真实 commandId 到位才进入普通命令轮询；对话归属沿用审批记录的。
+            approvalCards.removeValue(forKey: decision.approvalID)
+            runs[convID] = Self.freshRun(conversationId: convID, commandId: commandID)
+            syncRunTick()
+            Task { @MainActor in
+                await self.refreshConversations()
+                await self.fetchConversation(convID)
+                await self.refreshTerminal()
+            }
+        } else if card.isTerminal {
+            approvalCards.removeValue(forKey: decision.approvalID)
+            let convID = card.conversationID
+            Task { @MainActor in
+                await self.refreshConversations()
+                if let convID { await self.fetchConversation(convID) }
+            }
+        }
     }
 
     /// 切换 Agent。Agent 是**对话级**绑定：在已有对话里切到别的 Agent 会进入草稿态

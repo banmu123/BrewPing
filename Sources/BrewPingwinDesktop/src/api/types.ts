@@ -586,3 +586,56 @@ export interface PiProvidersInfo {
   /// 可选 api 清单。
   apis: PiApiOption[];
 }
+
+// ─── 命令审批（P1.1：与 macOS / Windows Rust typed DTO 对齐）──────────────────
+
+/// 危险规则命中原因（与后端 DangerHit 逐字段对齐）。
+export interface DangerReason {
+  code: string;
+  detail: string;
+}
+
+/// 审批状态：未裁决 / 已批准 / 已拒绝 / 超时 / 执行失败。
+export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "failed";
+
+export interface PendingApprovalDTO {
+  approvalId: string;
+  conversationId: string | null;
+  text: string;
+  reasons: DangerReason[];
+  expiresAt: string;
+}
+
+export interface SubmittedOutcome {
+  kind: "submitted";
+  conversationId: string;
+  commandId: string;
+  status: string;
+}
+
+export interface PendingSubmitOutcome extends PendingApprovalDTO {
+  kind: "pendingApproval";
+}
+
+export interface ResolvedSubmitOutcome {
+  kind: "resolved";
+  approvalId: string;
+  status: ApprovalStatus;
+  commandId: string | null;
+  conversationId: string | null;
+  error: string | null;
+}
+
+/// 提交结果的明确类型。禁止再用裸 conversationId 猜命令是否执行。
+export type CommandSubmitOutcome =
+  | SubmittedOutcome
+  | PendingSubmitOutcome
+  | ResolvedSubmitOutcome;
+
+export interface ApprovalDecisionDTO {
+  approvalId: string;
+  status: ApprovalStatus;
+  commandId: string | null;
+  conversationId: string | null;
+  error: string | null;
+}

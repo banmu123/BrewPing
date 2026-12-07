@@ -88,6 +88,10 @@ jobs:
       - name: Typecheck frontend
         working-directory: Sources/BrewPingwinDesktop
         run: npx tsc
+      - name: Approval state tests
+        # P1.1：纯状态机单测（Node 22 内置 test runner + TS 类型擦除，无新依赖）
+        working-directory: Sources/BrewPingwinDesktop
+        run: npm test
       - name: Build frontend
         # 🚨 必须构建：cargo test 编译 lib 时会展开 tauri::generate_context!()，
         # 而 tauri.conf.json 的 frontendDist=../dist 必须真实存在 —— dist/ 不入库

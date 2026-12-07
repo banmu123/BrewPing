@@ -112,6 +112,120 @@ public struct EnvSetupLog: Codable {
     public var line: String
 }
 
+/// 审批卡片展示的危险规则命中原因（与 `DangerHit` 逐字段对齐）。
+public struct DesktopDangerReason: Equatable {
+    public var code: String
+    public var detail: String
+
+    public init(code: String, detail: String) {
+        self.code = code
+        self.detail = detail
+    }
+}
+
+/// 桌面审批卡片的初始载荷。`pending` 阶段没有 commandId。
+public struct DesktopPendingApproval: Equatable {
+    public var approvalID: String
+    public var conversationID: String?
+    public var text: String
+    public var reasons: [DesktopDangerReason]
+    public var expiresAt: Date
+
+    public init(
+        approvalID: String,
+        conversationID: String?,
+        text: String,
+        reasons: [DesktopDangerReason],
+        expiresAt: Date
+    ) {
+        self.approvalID = approvalID
+        self.conversationID = conversationID
+        self.text = text
+        self.reasons = reasons
+        self.expiresAt = expiresAt
+    }
+}
+
+/// `send_command` 的明确结果。禁止再用裸 conversationId 让调用方猜是否执行。
+public enum DesktopCommandSubmitResult {
+    case submitted(conversationID: String, commandID: String, status: String?)
+    case pendingApproval(DesktopPendingApproval)
+}
+
+/// 桌面 UI 的审批卡片状态。终态是粘性的（迟到/重复裁决不会改写结果）。
+public struct DesktopApprovalCard: Equatable, Identifiable {
+    public var approvalID: String
+    public var conversationID: String?
+    public var text: String
+    public var reasons: [DesktopDangerReason]
+    public var expiresAt: Date
+    /// awaitingApproval / pending / approved / denied / expired / failed
+    public var status: String
+    public var commandID: String?
+    public var error: String?
+    public var deciding: Bool
+
+    public init(
+        approvalID: String,
+        conversationID: String?,
+        text: String,
+        reasons: [DesktopDangerReason],
+        expiresAt: Date,
+        status: String = "awaitingApproval",
+        commandID: String? = nil,
+        error: String? = nil,
+        deciding: Bool = false
+    ) {
+        self.approvalID = approvalID
+        self.conversationID = conversationID
+        self.text = text
+        self.reasons = reasons
+        self.expiresAt = expiresAt
+        self.status = status
+        self.commandID = commandID
+        self.error = error
+        self.deciding = deciding
+    }
+
+    public var id: String { approvalID }
+
+    public var isAwaiting: Bool {
+        status == "awaitingApproval" || status == "pending"
+    }
+
+    public var isTerminal: Bool {
+        ["approved", "denied", "expired", "failed"].contains(status)
+    }
+
+    /// 只有 approved + 真实 commandId 才允许进入普通命令轮询。
+    public var canEnterRunning: Bool {
+        status == "approved" && !(commandID ?? "").isEmpty
+    }
+}
+
+/// 审批裁决 / 状态查询的统一 DTO（status: pending/approved/denied/expired/failed）。
+public struct DesktopApprovalDecision: Equatable {
+    public var approvalID: String
+    public var status: String
+    public var commandID: String?
+    public var conversationID: String?
+    public var error: String?
+
+    public init(
+        approvalID: String,
+        status: String,
+        commandID: String? = nil,
+        conversationID: String? = nil,
+        error: String? = nil
+    ) {
+        self.approvalID = approvalID
+        self.status = status
+        self.commandID = commandID
+        self.conversationID = conversationID
+        self.error = error
+    }
+}
+
 /// `EnvSetupDone` 事件载荷
 public struct EnvSetupDone: Codable {
     public var task: String
@@ -291,7 +405,7 @@ public enum DesktopCommands {
         conversationId: String?,
         workdir: String?,
         approvalMode: String?
-    ) async throws -> String {
+    ) async throws -> DesktopCommandSubmitResult {
         try await offMain {
             let outcome = try ConversationCommandService.submit(
                 text: text,
@@ -306,26 +420,90 @@ public enum DesktopCommands {
             )
             switch outcome {
             case .ok(let success):
-                // Windows `send_command` 返回的是**对话 ID**（草稿态下由后端创建）。
-                return success.conversationID ?? conversationId ?? ""
+                return .submitted(
+                    conversationID: success.conversationID ?? conversationId ?? "",
+                    commandID: success.commandID,
+                    status: success.status
+                )
 
             case .pending(let approval):
-                // 挂起等确认：仍要返回对话 ID，桌面端才能显示/定位这条对话。
-                return approval.conversationID ?? ""
+                // 🚨 pending 没有 commandId、没有执行任务。返回明确 DTO，
+                // DesktopAppState 不得把它迁移成 queued / 显示思考动画。
+                return .pendingApproval(Self.pendingDTO(from: approval))
             }
         }
     }
 
-    /// 裁决一条挂起命令（桌面端目前把确认弹窗交给 iPhone / Apple Watch，
-    /// 该命令保留给未来的桌面内确认入口，语义与 HTTP 端完全一致）。
+    /// 裁决一条挂起命令。UI 只调用这里，绝不直接执行正文。
+    /// 重复裁决返回同一条终态（`ApprovalGate.decide` 消费 pending 后只剩 outcome），
+    /// 因此重复点击不会执行第二次。
     @discardableResult
-    public static func decideApproval(id: String, action: String) async throws -> String? {
+    public static func decideApproval(id: String, action: String) async throws -> DesktopApprovalDecision? {
         try await offMain {
-            let outcome = try ConversationCommandService.decide(
-                id: id, action: action, router: CommandRouter.shared, source: .desktop
-            )
-            return outcome?.status
+            do {
+                guard let outcome = try ConversationCommandService.decide(
+                    id: id, action: action, router: CommandRouter.shared, source: .desktop
+                ) else {
+                    return ApprovalGate.shared.outcome(id: id).map(Self.decision(from:))
+                }
+                return DesktopApprovalDecision(
+                    approvalID: id,
+                    status: outcome.status == "executed" ? "approved" : outcome.status,
+                    commandID: outcome.commandID,
+                    conversationID: outcome.conversationID,
+                    error: nil
+                )
+            } catch {
+                // execute 失败时 ConversationCommandService 已把 outcome 标成 failed。
+                return ApprovalGate.shared.outcome(id: id).map { outcome in
+                    var decision = Self.decision(from: outcome)
+                    decision.error = decision.error ?? error.localizedDescription
+                    return decision
+                }
+            }
         }
+    }
+
+    /// 桌面卡片轮询：iPhone / Watch 先裁决时在这里收敛（复用既有 Snapshot）。
+    public static func approvalStatus(id: String) -> DesktopApprovalDecision? {
+        switch ApprovalGate.shared.snapshot(id: id) {
+        case .resolved(let outcome):
+            return decision(from: outcome)
+        case .pending(let approval):
+            return DesktopApprovalDecision(
+                approvalID: approval.id,
+                status: "pending",
+                conversationID: approval.conversationID
+            )
+        case .unknown:
+            return nil
+        }
+    }
+
+    /// pending → 桌面 DTO 的纯映射（可测：不触碰真实 ConversationStore）。
+    static func pendingDTO(
+        from approval: PendingApproval,
+        gate: ApprovalGate = .shared
+    ) -> DesktopPendingApproval {
+        DesktopPendingApproval(
+            approvalID: approval.id,
+            conversationID: approval.conversationID,
+            text: approval.text,
+            reasons: approval.reasons.map {
+                DesktopDangerReason(code: $0.code, detail: $0.detail)
+            },
+            expiresAt: gate.expiresAt(for: approval)
+        )
+    }
+
+    static func decision(from outcome: ApprovalOutcome) -> DesktopApprovalDecision {
+        DesktopApprovalDecision(
+            approvalID: outcome.approvalID,
+            status: outcome.status.rawValue,
+            commandID: outcome.commandID,
+            conversationID: outcome.conversationID,
+            error: outcome.error
+        )
     }
 
     /// `stop_generation` —— 手动停止当前对话正在生成的命令。
