@@ -3253,6 +3253,31 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p11_desktop_entry_mode_matrix() {
+        // 同一桌面入口的四档语义：safe 普通放行 / askAll 任何命令挂起 / auto 放行。
+        let srv = spawn_server().await;
+        let conv = srv.state.conversations.create("opencode");
+
+        let plain = super::super::command_submission::submit_with_approval(
+            &srv.state, "echo hello", Some(&conv.id), ApprovalMode::Safe,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(plain, super::super::command_submission::SubmitOutcome::Submitted { .. }));
+
+        let asked = super::super::command_submission::submit_with_approval(
+            &srv.state, "echo hello", Some(&conv.id), ApprovalMode::AskAll,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(asked, super::super::command_submission::SubmitOutcome::PendingApproval { .. }));
+
+        let auto = super::super::command_submission::submit_with_approval(
+            &srv.state, "sudo reboot", Some(&conv.id), ApprovalMode::Auto,
+            Some("desktop"), None,
+        ).await.unwrap();
+        assert!(matches!(auto, super::super::command_submission::SubmitOutcome::Submitted { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p11_approve_executes_once_and_repeat_is_noop() {
         let srv = spawn_server().await;
         srv.state.approval.set_mode(ApprovalMode::AskAll);
