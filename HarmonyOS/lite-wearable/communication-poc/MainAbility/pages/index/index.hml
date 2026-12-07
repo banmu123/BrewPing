@@ -1,0 +1,36 @@
+<div class="page">
+  <div class="topbar">
+    <text class="title">BrewPing P1</text>
+    <text class="mode">{{ mode === 'mock' ? 'MOCK' : 'LIVE' }}</text>
+  </div>
+
+  <div class="card status">
+    <div class="row">
+      <text class="dot {{ phoneState === '手机已连接' ? 'ok' : 'bad' }}">●</text>
+      <text class="label">{{ phoneState }}</text>
+    </div>
+    <div class="row">
+      <text class="label">Desktop：{{ desktopState }}</text>
+    </div>
+    <div class="row meta">
+      <text class="meta">seq {{ lastSeq }} · {{ lastTime }}</text>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button class="btn" onclick="onPing">Ping</button>
+    <button class="btn" onclick="onResync">状态</button>
+    <button class="btn" onclick="onList">会话</button>
+  </div>
+
+  <div class="card log">
+    <list class="loglist">
+      <list-item class="logitem" for="{{ item in log }}">
+        <text class="logtext">{{ item }}</text>
+      </list-item>
+    </list>
+    <text class="empty" show="{{ log.length === 0 }}">暂无消息</text>
+  </div>
+
+  <text class="error" show="{{ error !== '' }}">{{ error }}</text>
+</div>
