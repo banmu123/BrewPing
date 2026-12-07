@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use super::command_runner;
 use super::conversation_store::ConvError;
-use super::http_server::{json_response, submit_command, AppState};
+use super::http_server::{json_response, AppState};
 
 #[derive(Deserialize, Default)]
 pub struct ListConversationsQuery {
@@ -113,36 +113,53 @@ pub async fn handle_create_conversation(
     let mut submission: Option<(u16, Option<String>, Option<String>)> = None;
     let mut pending_approval: Option<super::approval_gate::PendingApproval> = None;
     if !first_message.trim().is_empty() {
-        // 授权门卫必须在 submit 之前（与 POST /api/message 同一判定点）：
-        // 没有它，safe/askAll 档位下首条消息会绕过确认直接执行。
-        let effective_mode = conv
-            .approval_mode
-            .as_deref()
-            .and_then(super::approval_gate::ApprovalMode::parse)
-            .unwrap_or_else(|| state.approval.mode());
-        match state
-            .approval
-            .check_with(&first_message, effective_mode, Some(&conv.id))
+        // 🚨 与 POST /api/message、桌面 Tauri 共用同一判定服务，门卫只跑一次。
+        let effective_mode = super::command_submission::effective_mode(&state, Some(&conv.id));
+        match super::command_submission::submit_with_approval(
+            &state,
+            &first_message,
+            Some(&conv.id),
+            effective_mode,
+            Some("ios"),
+            None,
+        )
+        .await
         {
-            super::approval_gate::Decision::Pending(approval) => {
-                pending_approval = Some(approval);
+            Ok(super::command_submission::SubmitOutcome::PendingApproval {
+                approval_id,
+                text,
+                reasons,
+                expires_at,
+                ..
+            }) => {
+                pending_approval = Some(super::approval_gate::PendingApproval {
+                    id: approval_id,
+                    text,
+                    reasons,
+                    created_at: chrono::Utc::now(),
+                    expires_at: chrono::DateTime::parse_from_rfc3339(&expires_at)
+                        .map(|d| d.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now()),
+                    conversation_id: Some(conv.id.clone()),
+                });
                 submission = Some((200, None, Some("pending_approval".to_string())));
             }
-            super::approval_gate::Decision::Allow => {
-                match submit_command(&state, &first_message, Some(&conv.id), None, Some("ios"), None).await {
-                    Ok(response) => {
-                        submission = Some((
-                            200,
-                            response.command_id.clone(),
-                            response.status.clone(),
-                        ));
-                    }
-                    Err(status) => {
-                        // 创建本身已成功；提交失败（如授权挂起之外的 4xx）不算创建失败。
-                        log::warn!("first message submit failed (HTTP {})", status.as_u16());
-                        submission = Some((status.as_u16(), None, None));
-                    }
-                }
+            Ok(super::command_submission::SubmitOutcome::Submitted {
+                command_id,
+                status,
+                ..
+            }) => {
+                submission = Some((200, Some(command_id), Some(status)));
+            }
+            Ok(super::command_submission::SubmitOutcome::Resolved {
+                status, ..
+            }) => {
+                submission = Some((200, None, Some(status)));
+            }
+            Err(status) => {
+                // 创建本身已成功；提交失败（如授权挂起之外的 4xx）不算创建失败。
+                log::warn!("first message submit failed (HTTP {})", status.as_u16());
+                submission = Some((status.as_u16(), None, None));
             }
         }
     }
