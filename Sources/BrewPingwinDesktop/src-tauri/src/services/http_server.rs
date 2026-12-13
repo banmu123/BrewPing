@@ -1732,6 +1732,8 @@ mod tests {
             } else {
                 None
             },
+            runtime_available: None,
+            diagnostic: None,
         }
     }
 
@@ -2264,6 +2266,8 @@ mod tests {
             active: true,
             executable: Some(bat.to_string_lossy().to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
 
         post(srv.port, "/api/session/start", "");
@@ -3329,6 +3333,8 @@ mod tests {
             active: true,
             executable: Some("cmd".to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
 
         // 设一个"当前存在"的 workdir，然后删掉它
@@ -3399,6 +3405,8 @@ mod tests {
             active: true,
             executable: Some(bat.to_string_lossy().to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
         // submit_command 的回显与 response 拼接都发生在 terminal entry 存在时
         // （`map.get_mut(&aid)`），不 init 的话 response 会是空串。
@@ -3474,6 +3482,8 @@ mod tests {
             active: true,
             executable: Some(bat.to_string_lossy().to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
         bat
     }
@@ -3673,6 +3683,8 @@ mod tests {
             active: true,
             executable: Some(bat.to_string_lossy().to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
         bat
     }
@@ -3810,6 +3822,8 @@ mod tests {
             active: true,
             executable: Some(bat.to_string_lossy().to_string()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
         post(srv.port, "/api/session/start", "");
         let (code, v) = post(srv.port, "/api/message", r#"{"text":"will fail"}"#);

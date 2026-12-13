@@ -75,6 +75,9 @@ pub fn build_interactive_launch(
         CommandBuilder::new(path)
     };
     cmd.env("TERM", "xterm-256color");
+    // 与 headless / 版本探测共用同一份 GUI PATH：TUI 内部若 spawn node 子进程，
+    // 也能在 Finder 启动的环境下解析到运行时。
+    cmd.env("PATH", crate::services::agent_discovery::runtime_path_env());
     Ok(LaunchSpec {
         command: cmd,
         label: if mock_mode { "mock-tui" } else { "opencode" },

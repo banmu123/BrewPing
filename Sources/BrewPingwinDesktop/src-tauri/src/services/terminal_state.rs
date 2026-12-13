@@ -116,7 +116,9 @@ mod tests {
             active: true,
             executable: Some(id.into()),
             version: None,
-        }
+        runtime_available: None,
+        diagnostic: None,
+}
     }
 
     // TC-TS-01  行号自增且连续，从 0 开始

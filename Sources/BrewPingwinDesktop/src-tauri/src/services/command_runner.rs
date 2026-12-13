@@ -167,7 +167,11 @@ pub async fn append_to_conversation(
         .conversations
         .append(conv_id, role, text, source, command_id);
     if appended.is_some() {
-        emit(state, "conversations-changed", serde_json::json!({ "id": conv_id }));
+        emit(
+            state,
+            "conversations-changed",
+            serde_json::json!({ "id": conv_id }),
+        );
     }
 }
 
@@ -185,10 +189,7 @@ pub async fn ensure_terminal_entry(state: &AppState, agent_id: &str) {
             .unwrap_or_else(|| agent_id.to_string());
         map.insert(
             agent_id.to_string(),
-            crate::services::terminal_state::AgentTerminalState::new(
-                agent_id.to_string(),
-                name,
-            ),
+            crate::services::terminal_state::AgentTerminalState::new(agent_id.to_string(), name),
         );
     }
 }
@@ -217,7 +218,11 @@ async fn fail_command(
     state.conversations.set_latest_command(conv_id, None);
     // 清指针必须再广播一次：否则前端拿到的快照还带着旧 commandId，
     // 界面会一直卡在"正在思考…"（isBusy 恒真）。
-    emit(state, "conversations-changed", serde_json::json!({ "id": conv_id }));
+    emit(
+        state,
+        "conversations-changed",
+        serde_json::json!({ "id": conv_id }),
+    );
     emit(state, "terminal-updated", serde_json::json!({}));
 }
 
@@ -248,7 +253,16 @@ pub async fn execute_agent_command(
         .cloned();
     let Some(agent) = agent_entry else {
         let msg = format!("Agent '{agent_id}' not available");
-        fail_command(state, &command_id, &conversation_id, &agent_id, &msg, None, None).await;
+        fail_command(
+            state,
+            &command_id,
+            &conversation_id,
+            &agent_id,
+            &msg,
+            None,
+            None,
+        )
+        .await;
         return;
     };
     let Some(executable) = agent.executable.clone() else {
@@ -351,27 +365,11 @@ pub async fn execute_agent_command(
         if let Some(dir) = workdir_clone.as_deref() {
             cmd.current_dir(dir);
         }
-        #[cfg(windows)]
-        {
-            if let Ok(path) = std::env::var("PATH") {
-                // extra_path_dirs 覆盖 ~/.local/bin（claude 原生安装）、scoop shims、
-                // npm 全局目录与 nvm 各版本目录——本进程 PATH 过期（刚装完
-                // NVM/CLI 未重启）时也能找到新装的 CLI
-                let extra = crate::services::agent_discovery::extra_path_dirs().join(";");
-                cmd.env("PATH", format!("{};{}", extra, path));
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            // macOS：GUI 进程从 Finder 启动时 PATH 只有 /usr/bin:/bin:…，
-            // nvm / Homebrew / npm -g 装的 CLI 全都不在。与 Swift
-            // `SystemCommand.run(additionalPATHEntries:)` 一样**前置**注入
-            // （`#!/usr/bin/env node` 的 shim 必须优先解析到匹配的运行时）。
-            if let Ok(path) = std::env::var("PATH") {
-                let extra = crate::services::agent_discovery::extra_path_dirs().join(":");
-                cmd.env("PATH", format!("{}:{}", extra, path));
-            }
-        }
+        // ★ 与「版本探测」使用**同一份** PATH（agent_discovery::runtime_path_env）：
+        // 探测能跑通的运行时，实际执行也一定能找到；绝不允许两套解析规则。
+        // macOS 从 Finder 启动时进程 PATH 只有 /usr/bin:/bin，nvm/Homebrew 的
+        // `#!/usr/bin/env node` shim 必须靠这份 PATH 才能解析到 node。
+        cmd.env("PATH", crate::services::agent_discovery::runtime_path_env());
 
         // ★ 不留控制台窗口：CLI 多为 .cmd 包装，未加标志时每条命令弹一个黑窗。
         crate::services::proc::hide_console(&mut cmd);
@@ -436,8 +434,7 @@ pub async fn execute_agent_command(
                 // handle_get_message 据此权威判定（客户端绝不自己猜）。
                 state.command_store.mark_output(&command_id).await;
 
-                let mut lines: Vec<String> =
-                    line_buf.split('\n').map(|s| s.to_string()).collect();
+                let mut lines: Vec<String> = line_buf.split('\n').map(|s| s.to_string()).collect();
                 line_buf = lines.pop().unwrap_or_default();
                 let complete: Vec<String> = lines
                     .into_iter()
@@ -458,13 +455,7 @@ pub async fn execute_agent_command(
                     .map(|t| t.elapsed() >= std::time::Duration::from_millis(50))
                     .unwrap_or(true);
                 if due {
-                    emit_stream_delta(
-                        state,
-                        &conversation_id,
-                        &command_id,
-                        &stdout_text,
-                        false,
-                    );
+                    emit_stream_delta(state, &conversation_id, &command_id, &stdout_text, false);
                     last_emit = Some(std::time::Instant::now());
                 }
             }
@@ -530,7 +521,9 @@ pub async fn execute_agent_command(
                 Some(&command_id),
             )
             .await;
-            state.conversations.set_latest_command(&conversation_id, None);
+            state
+                .conversations
+                .set_latest_command(&conversation_id, None);
             // 清指针后补广播（同 fail_command）：前端据此解除 busy。
             emit(
                 state,
@@ -573,7 +566,9 @@ pub async fn execute_agent_command(
                 Some(&command_id),
             )
             .await;
-            state.conversations.set_latest_command(&conversation_id, None);
+            state
+                .conversations
+                .set_latest_command(&conversation_id, None);
             emit(
                 state,
                 "conversations-changed",

@@ -221,6 +221,8 @@ mod tests {
             } else {
                 None
             },
+            runtime_available: None,
+            diagnostic: None,
         }
     }
 

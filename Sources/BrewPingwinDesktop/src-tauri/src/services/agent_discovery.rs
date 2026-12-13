@@ -22,6 +22,11 @@ pub struct AgentEntry {
     pub active: bool,
     pub executable: Option<String>,
     pub version: Option<String>,
+    /// 运行时（Node 等）是否可用：版本探测失败时用于区分「没装」与「装了但跑不起来」。
+    /// `None` = 未做运行时判定（例如未安装的 Agent）。
+    pub runtime_available: Option<bool>,
+    /// 给用户看的脱敏诊断（不含路径细节/环境变量），例如 Node 运行时缺失。
+    pub diagnostic: Option<String>,
 }
 
 /// Serializable version for API responses (matches macOS/iOS AgentEntry schema).
@@ -33,6 +38,12 @@ pub struct AgentEntryApi {
     pub active: bool,
     pub executable: bool,
     pub version: Option<String>,
+    /// 运行时是否可用；老客户端忽略该字段即可（向后兼容）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_available: Option<bool>,
+    /// 脱敏诊断（不包含真实环境变量/凭据）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
     /// 用户选定的工作目录；`null` = 未指定（跟随进程当前目录）。
     /// 由 `http_server::handle_agents` / `handle_discovery_refresh` 与 `lib.rs`
     /// 的 Tauri command 从 `WorkdirPrefs` 填充，`From<&AgentEntry>` 保持 `None`。
@@ -49,6 +60,8 @@ impl From<&AgentEntry> for AgentEntryApi {
             active: entry.active,
             executable: entry.installed,
             version: entry.version.clone(),
+            runtime_available: entry.runtime_available,
+            diagnostic: entry.diagnostic.clone(),
             workdir: None,
         }
     }
@@ -89,20 +102,34 @@ pub fn discover() -> Vec<AgentEntry> {
 
 /// Discover a single agent: locate executable and get version.
 fn discover_one(def: &AgentDefinition) -> AgentEntry {
-    let (installed, executable, version) = match locate_command(def.command) {
+    match locate_command(def.command) {
         Some(path) => {
-            let ver = get_version(&path, def.version_args);
-            (true, Some(path), ver)
+            let version = get_version(&path, def.version_args);
+            // 二进制存在但版本探测失败：区分「Node 运行时缺失」与「其它探测失败」，
+            // 绝不能把 `env: node: No such file...` 当成版本号。
+            let (runtime_available, diagnostic) =
+                classify_probe(version.is_some(), node_runtime_available());
+            AgentEntry {
+                id: def.id.to_string(),
+                name: def.name.to_string(),
+                installed: true,
+                active: true,
+                executable: Some(path),
+                version,
+                runtime_available,
+                diagnostic,
+            }
         }
-        None => (false, None, None),
-    };
-    AgentEntry {
-        id: def.id.to_string(),
-        name: def.name.to_string(),
-        installed,
-        active: installed,
-        executable,
-        version,
+        None => AgentEntry {
+            id: def.id.to_string(),
+            name: def.name.to_string(),
+            installed: false,
+            active: false,
+            executable: None,
+            version: None,
+            runtime_available: None,
+            diagnostic: None,
+        },
     }
 }
 
@@ -188,9 +215,7 @@ fn find_npm_global_command(command: &str) -> Option<String> {
             format!("{}\\{}", prefix, command),
         ]
     } else {
-        vec![
-            format!("{}/bin/{}", prefix, command),
-        ]
+        vec![format!("{}/bin/{}", prefix, command)]
     };
 
     for candidate in &candidates {
@@ -229,26 +254,195 @@ fn check_common_locations(command: &str) -> Option<String> {
     None
 }
 
+/// 版本探测超时：GUI 启动路径上不能被一个卡住的 CLI 拖死。
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 合并 PATH：`extra` 在前、`base` 在后，按**目录**去重且保序。
+///
+/// 纯函数，便于测试（不读环境变量、不碰文件系统）。
+pub(crate) fn merge_path_dirs(extra: &[String], base: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in extra.iter().map(|s| s.as_str()).chain(base.split(':')) {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        if seen.insert(dir.to_string()) {
+            out.push(dir.to_string());
+        }
+    }
+    out
+}
+
+/// GUI 进程真正使用的 PATH 字符串。
+///
+/// 组成：`extra_path_dirs()`（nvm default bin → Homebrew → … → 其它 nvm 版本）
+/// 在前，当前进程 PATH 在后；只保留**实际存在的目录**（spec：只添加存在且可执行的目录）。
+/// 不执行任何 shell 初始化脚本，因此 Finder 启动也可预测。
+pub(crate) fn runtime_path_env() -> String {
+    let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    build_runtime_path(&extra_path_dirs(), &base, |p| {
+        p.is_dir() && dir_is_searchable(p)
+    })
+}
+
+/// 纯函数版：合并 + 去重 + 只保留 `keep` 认可的目录，拼成 PATH 字符串。
+/// 测试可注入临时目录与自己的存在性判定，不依赖真实环境。
+pub(crate) fn build_runtime_path(
+    extra: &[String],
+    base: &str,
+    keep: impl Fn(&std::path::Path) -> bool,
+) -> String {
+    merge_path_dirs(extra, base)
+        .into_iter()
+        .filter(|dir| keep(std::path::Path::new(dir)))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(unix)]
+fn dir_is_searchable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn dir_is_searchable(_p: &std::path::Path) -> bool {
+    true
+}
+
+/// 用带超时的 `spawn` 跑探测命令，返回合并后的 stdout/stderr。
+///
+/// 用 `Child::try_wait` 轮询而不是 `wait_timeout` crate：少一个依赖，行为可测。
+fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    path_env: Option<&str>,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(path) = path_env {
+        cmd.env("PATH", path);
+    }
+    hide_console(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None; // 超时：按"探测失败"处理，绝不阻塞 GUI
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut out);
+    }
+    let mut err = String::new();
+    if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_string(&mut err);
+    }
+    out.push_str(&err);
+    let text = out.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// 判断探测输出是不是「运行时缺失」类错误（不能当版本号）。
+fn looks_like_runtime_error(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("command not found")
+        || lower.contains("not found")
+        || lower.starts_with("env:")
+        || lower.contains("cannot find module")
+}
+
+/// 用指定 PATH 探测版本（测试可直接注入 PATH）。
+pub(crate) fn probe_version_with_path(
+    path: &str,
+    args: &[&str],
+    path_env: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let raw = run_with_timeout(path, args, Some(path_env), timeout)?;
+    if looks_like_runtime_error(&raw) {
+        return None;
+    }
+    let version = extract_version(&raw);
+    // 纯错误文本（无数字）也不当版本号
+    if !version.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(version)
+}
+
 /// Get version string from a command.
 ///
 /// `pub(crate)`：供 `env_setup` 的环境检测复用（同一定位、同一版本提取规则）。
+///
+/// ★ Phase 6A：必须用 **GUI 解析后的 PATH** 执行，否则 `#!/usr/bin/env node`
+/// 的 shim（Codex CLI）会报 `env: node: No such file or directory`。
 pub(crate) fn get_version(path: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(path);
-    cmd.args(args);
-    // 启动时 discover() 会对每个 agent 调一次 —— 这里不加标志就是「打开应用满屏 cmd」
-    hide_console(&mut cmd);
-    let output = cmd.output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = if !stdout.trim().is_empty() {
-        stdout.trim()
+    probe_version_with_path(path, args, &runtime_path_env(), VERSION_PROBE_TIMEOUT)
+}
+
+/// 探测结果分类（纯函数，便于断言语义）。
+///
+/// - 有版本 → runtime 可用，无诊断；
+/// - 无版本但 node 在 → runtime 可用，诊断"探测失败"（不把错误文本当版本）；
+/// - 无版本且 node 缺失 → runtime 不可用，明确提示 Node 缺失。
+pub(crate) fn classify_probe(
+    has_version: bool,
+    node_available: bool,
+) -> (Option<bool>, Option<String>) {
+    if has_version {
+        (Some(true), None)
+    } else if node_available {
+        (
+            Some(true),
+            Some(
+                "version probe failed (runtime present, command did not report a version)"
+                    .to_string(),
+            ),
+        )
     } else {
-        stderr.trim()
-    };
-    if raw.is_empty() {
-        return None;
+        (
+            Some(false),
+            Some("Node.js runtime not found in GUI environment".to_string()),
+        )
     }
-    Some(extract_version(raw))
+}
+
+/// Node 运行时是否可用（用同一份 GUI PATH 探测）。
+pub(crate) fn node_runtime_available() -> bool {
+    let path_env = runtime_path_env();
+    let Some(node) = which_in_path("node", &path_env) else {
+        return false;
+    };
+    probe_version_with_path(&node, &["--version"], &path_env, VERSION_PROBE_TIMEOUT).is_some()
+}
+
+fn which_in_path(command: &str, path_env: &str) -> Option<String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    which::which_in(command, Some(path_env.to_string()), cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
 }
 
 /// Extract a clean version string from raw command output.
@@ -391,9 +585,7 @@ pub(crate) fn nvm_version_dirs() -> Vec<String> {
         return Vec::new();
     };
     #[cfg(not(windows))]
-    let root = std::path::Path::new(&home)
-        .join("versions")
-        .join("node");
+    let root = std::path::Path::new(&home).join("versions").join("node");
     #[cfg(windows)]
     let root = PathBuf::from(&home);
 
@@ -404,7 +596,8 @@ pub(crate) fn nvm_version_dirs() -> Vec<String> {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
             // 两端都用 v 前缀（v22.14.0）；`node` / `latest` 之类别名目录跳过
-            if name.starts_with('v') && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            if name.starts_with('v') && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
                 Some((name, entry.path().to_string_lossy().to_string()))
             } else {
                 None
@@ -541,7 +734,12 @@ pub(crate) fn conventional_search_paths() -> Vec<String> {
     ] {
         paths.push(p.to_string());
     }
-    paths.push(home.join(".local").join("bin").to_string_lossy().to_string());
+    paths.push(
+        home.join(".local")
+            .join("bin")
+            .to_string_lossy()
+            .to_string(),
+    );
     // 其它 Node / CLI 生态的官方安装位置：
     // - `~/.opencode/bin`：opencode 自己的安装脚本装在这里（不是 npm 全局）
     // - `~/.bun/bin`：bun 的全局 bin
@@ -550,7 +748,10 @@ pub(crate) fn conventional_search_paths() -> Vec<String> {
         home.join(".opencode").join("bin"),
         home.join(".bun").join("bin"),
         home.join(".volta").join("bin"),
-        home.join(".fnm").join("aliases").join("default").join("bin"),
+        home.join(".fnm")
+            .join("aliases")
+            .join("default")
+            .join("bin"),
         home.join("Library")
             .join("Application Support")
             .join("fnm")
@@ -703,9 +904,17 @@ mod tests {
     fn installed_implies_executable_path() {
         for a in discover() {
             if a.installed {
-                assert!(a.executable.is_some(), "{} installed 但 executable 为空", a.id);
+                assert!(
+                    a.executable.is_some(),
+                    "{} installed 但 executable 为空",
+                    a.id
+                );
             } else {
-                assert!(a.executable.is_none(), "{} 未安装却带 executable 路径", a.id);
+                assert!(
+                    a.executable.is_none(),
+                    "{} 未安装却带 executable 路径",
+                    a.id
+                );
             }
         }
     }
@@ -720,6 +929,8 @@ mod tests {
             active: true,
             executable: Some("C:/npm/opencode.cmd".into()),
             version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         };
         let api = AgentEntryApi::from(&installed);
         assert!(api.executable);
@@ -748,12 +959,17 @@ mod tests {
             active: false,
             executable: Some("codex".into()),
             version: Some("2.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
         });
         let v = serde_json::to_value(&api).unwrap();
         for key in ["id", "name", "installed", "active", "executable", "version"] {
             assert!(v.get(key).is_some(), "缺少字段 {key}");
         }
-        assert!(v["executable"].is_boolean(), "executable 必须是布尔，不能是路径字符串");
+        assert!(
+            v["executable"].is_boolean(),
+            "executable 必须是布尔，不能是路径字符串"
+        );
     }
 
     // TC-AD-07  `nvm root` 输出解析（nvm-windows 可装在自定义位置，如 D:\programs\nvm）
@@ -786,7 +1002,10 @@ mod tests {
     // TC-AD-09  nvm default 别名：只接受可静态比较的数字版本
     #[test]
     fn default_alias_only_accepts_numeric_versions() {
-        assert_eq!(sanitized_default_alias("v22.12.0\n"), Some("22.12.0".into()));
+        assert_eq!(
+            sanitized_default_alias("v22.12.0\n"),
+            Some("22.12.0".into())
+        );
         assert_eq!(sanitized_default_alias("22.12.0"), Some("22.12.0".into()));
         assert_eq!(sanitized_default_alias("lts/hydrogen"), None);
         assert_eq!(sanitized_default_alias("  "), None);
@@ -824,18 +1043,180 @@ mod tests {
     #[test]
     fn conventional_paths_cover_macos_install_locations() {
         let paths = conventional_search_paths();
-        assert!(paths.iter().any(|p| p == "/opt/homebrew/bin"), "缺 Apple Silicon Homebrew");
-        assert!(paths.iter().any(|p| p == "/usr/local/bin"), "缺 Intel Homebrew");
+        assert!(
+            paths.iter().any(|p| p == "/opt/homebrew/bin"),
+            "缺 Apple Silicon Homebrew"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/usr/local/bin"),
+            "缺 Intel Homebrew"
+        );
         let home = dirs::home_dir().unwrap();
         assert!(
-            paths.contains(&home.join(".local").join("bin").to_string_lossy().to_string()),
+            paths.contains(
+                &home
+                    .join(".local")
+                    .join("bin")
+                    .to_string_lossy()
+                    .to_string()
+            ),
             "缺 ~/.local/bin（Claude Code 原生安装位置）"
         );
-        assert!(paths.iter().any(|p| p.ends_with("aliases/default/bin")), "缺 fnm 默认别名 bin");
+        assert!(
+            paths.iter().any(|p| p.ends_with("aliases/default/bin")),
+            "缺 fnm 默认别名 bin"
+        );
         // 去重：同一目录不应出现两次（PATH 里重复项会让 which 结果不确定）
         let mut dedup = paths.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), paths.len(), "常规路径不应重复：{paths:?}");
+    }
+
+    // ─── Phase 6A：Finder 环境运行时解析 ─────────────────────────────────────
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "brewping-6a-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    // TC-6A-01  PATH 已包含 Node 目录时不会重复追加
+    #[test]
+    fn merge_path_dedupes_existing_node_dir() {
+        let merged = merge_path_dirs(
+            &["/opt/homebrew/bin".into(), "/usr/bin".into()],
+            "/opt/homebrew/bin:/usr/bin:/bin",
+        );
+        assert_eq!(merged, vec!["/opt/homebrew/bin", "/usr/bin", "/bin"]);
+    }
+
+    // TC-6A-02  Finder 式精简 PATH：补上存在的 Node 目录，跳过不存在的
+    #[test]
+    fn build_runtime_path_adds_only_existing_dirs() {
+        let a = tmpdir("exists-a");
+        let b = tmpdir("missing-b"); // 故意删掉
+        std::fs::remove_dir_all(&b).unwrap();
+        let extra = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        ];
+        let path = build_runtime_path(&extra, "/usr/bin:/bin", |p| p.is_dir());
+        assert!(path.starts_with(&a.to_string_lossy().to_string()));
+        assert!(path.contains("/usr/bin"));
+        assert!(
+            !path.contains(&b.to_string_lossy().to_string()),
+            "不存在的目录必须剔除"
+        );
+    }
+
+    // TC-6A-03  NVM 多版本：default 别名优先，其余 semver 降序
+    #[test]
+    fn nvm_default_version_wins_over_newer() {
+        let names = vec![
+            "v18.20.0".to_string(),
+            "v20.10.0".to_string(),
+            "v22.1.0".to_string(),
+        ];
+        let ordered = ordered_nvm_version_dirs(&names, Some("20.10.0"));
+        assert_eq!(ordered[0], "v20.10.0", "default 别名版本必须排最前");
+        assert_eq!(ordered[1], "v22.1.0");
+        assert_eq!(ordered[2], "v18.20.0");
+    }
+
+    // TC-6A-04  Node 缺失时，shim 的错误文本不得成为版本号
+    #[cfg(unix)]
+    #[test]
+    fn missing_node_never_becomes_version_text() {
+        let dir = tmpdir("no-node");
+        let codex = write_script(
+            &dir,
+            "codex",
+            "#!/bin/sh\necho 'env: node: No such file or directory'\nexit 127\n",
+        );
+        let out = probe_version_with_path(
+            &codex.to_string_lossy(),
+            &["--version"],
+            &dir.to_string_lossy(), // PATH 里没有 node
+            std::time::Duration::from_secs(2),
+        );
+        assert!(out.is_none(), "错误文本不能当版本号：{out:?}");
+        let (runtime, diag) = classify_probe(false, false);
+        assert_eq!(runtime, Some(false));
+        assert!(diag.unwrap().contains("Node.js runtime not found"));
+    }
+
+    // TC-6A-05  PATH 里补上 node 后，同一个 shim 能探测出版本
+    #[cfg(unix)]
+    #[test]
+    fn shim_resolves_with_node_on_path() {
+        let dir = tmpdir("with-node");
+        write_script(&dir, "node", "#!/bin/sh\necho v22.14.0\n");
+        let codex = write_script(
+            &dir,
+            "codex",
+            "#!/bin/sh\nif ! command -v node >/dev/null 2>&1; then echo 'env: node: No such file or directory'; exit 127; fi\necho 'codex-cli 0.44.0'\n",
+        );
+        let out = probe_version_with_path(
+            &codex.to_string_lossy(),
+            &["--version"],
+            &dir.to_string_lossy(),
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(out.as_deref(), Some("0.44.0"));
+    }
+
+    // TC-6A-06  探测超时必须返回 None 且不阻塞（脚本 sleep 5s，预算 200ms）
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_is_bounded() {
+        let dir = tmpdir("timeout");
+        let slow = write_script(&dir, "slow", "#!/bin/sh\nsleep 5\necho 1.0.0\n");
+        let started = std::time::Instant::now();
+        let out = probe_version_with_path(
+            &slow.to_string_lossy(),
+            &[],
+            &dir.to_string_lossy(),
+            std::time::Duration::from_millis(200),
+        );
+        assert!(out.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "探测必须在超时后立刻返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    // TC-6A-07  没有数字的输出（权限错误等）也不当版本号
+    #[cfg(unix)]
+    #[test]
+    fn non_version_output_is_rejected() {
+        let dir = tmpdir("no-version");
+        let bin = write_script(&dir, "weird", "#!/bin/sh\necho 'permission denied'\n");
+        assert!(probe_version_with_path(
+            &bin.to_string_lossy(),
+            &[],
+            &dir.to_string_lossy(),
+            std::time::Duration::from_secs(2),
+        )
+        .is_none());
     }
 
     // TC-AD-12  extra_path_dirs 在 macOS 上也必须非空（否则子进程找不到 CLI）
