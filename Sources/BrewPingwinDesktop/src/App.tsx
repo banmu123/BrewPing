@@ -15,13 +15,11 @@ import {
   Info,
   Layers,
   Loader2,
-  Minus,
   Pin,
   PinOff,
   QrCode,
   RefreshCw,
   ShieldCheck,
-  Square,
   SquarePen,
   SquareTerminal,
   Trash2,
@@ -264,14 +262,6 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  /// 窗口控制（无边框自绘标题栏）。
-  /// 失败绝不能静默：窗口命令走 Tauri IPC，若 capabilities 未授予权限会 reject，
-  /// 而 `void p` 会把错误吞掉，表现为「点了没反应」——这里统一记录。
-  const winAction = useCallback((run: () => Promise<void>) => {
-    run().catch((e) => {
-      console.error("[window-control]", String(e));
-    });
-  }, []);
   const [dockOpen, setDockOpen] = useState(false);
   // 交互式 PTY 终端面板（Phase 4 实验功能，后端默认关闭；打开面板不等于启动会话）。
   const [interactiveOpen, setInteractiveOpen] = useState(false);
@@ -984,35 +974,16 @@ export default function App() {
 
   return (
     <div className="flex h-svh w-full flex-col overflow-hidden bg-background">
-      {/* ─── 自定义标题栏（无边框窗口：整条可拖拽；品牌名不重复展示，只留窗口控制）── */}
-      <div data-tauri-drag-region className="flex h-7 shrink-0 select-none items-center justify-end bg-background">
-        <div className="flex h-full">
-          <button
-            type="button"
-            className="flex h-full w-11 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground"
-            onClick={() => winAction(() => getCurrentWindow().minimize())}
-            title={t("win.minimize")}
-          >
-            <Minus size={14} />
-          </button>
-          <button
-            type="button"
-            className="flex h-full w-11 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground"
-            onClick={() => winAction(() => getCurrentWindow().toggleMaximize())}
-            title={t("win.maximize")}
-          >
-            <Square size={11} />
-          </button>
-          <button
-            type="button"
-            className="flex h-full w-11 items-center justify-center text-muted-foreground hover:bg-destructive hover:text-white"
-            onClick={() => winAction(() => getCurrentWindow().close())}
-            title={t("win.close")}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      </div>
+      {/* ─── 原生标题栏（Overlay）：交通灯由 macOS 绘制在左上角，
+          这里只保留一条可拖拽区，并给红黄绿留出 ~78px 的左侧空位。
+          不再自绘最小化/最大化/关闭，也不重复显示品牌名（侧栏已有）。 ─── */}
+      <div
+        data-tauri-drag-region
+        className="h-8 shrink-0 select-none bg-background"
+        onDoubleClick={() => {
+          void getCurrentWindow().toggleMaximize().catch(() => undefined);
+        }}
+      />
 
       <div className="flex min-h-0 flex-1">
       {/* ─── 左侧边栏（悬浮圆角卡片：四周留缝、内容裁切在圆角内） ─────────────── */}

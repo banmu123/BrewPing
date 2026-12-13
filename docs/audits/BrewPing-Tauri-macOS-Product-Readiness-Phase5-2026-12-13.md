@@ -81,6 +81,12 @@ CPU 随累计输出线性恶化。
 - 🚨 发现并修复 Phase 4 的阻断：`Cargo.toml` 因新增测试用 `[[bin]] pty-mock-tui`
   未设 `default-run`，`tauri build` 直接报 *failed to find main binary* —— **Phase 4 HEAD 打不出 .app**；
 - `[Finder GUI]` 通过 LaunchServices（`open -n`）真实启动，窗口 900×670 上屏，渲染欢迎页；
+- `[Finder GUI]` **原生交通灯（2026-12-13 晚追加）**：窗口从 `decorations:false` 自绘按钮
+  改为 `decorations:true + titleBarStyle:"Overlay" + hiddenTitle:true`：红黄绿由 macOS 绘制在
+  左上角，去掉右侧三个自绘按钮与重复品牌文字；实测激活态为彩色、非激活态为灰色（系统行为）；
+- `[Finder GUI]` **Cmd+W**：窗口消失（`onscreen=false`），进程仍存活、18894 仍 200；
+  托盘「显示主窗口」可恢复（AX 触发）；
+- `[Finder GUI]` **Cmd+Q**：进程归 0、端口关闭；
 - `[Finder GUI]` 单实例：第二次 `open -n` 后进程数仍为 1；
 - `[Finder GUI]` HTTP 18891 `/api/status` 返回 online；mDNS 启动日志存在；
 - `[Finder GUI]` 数据隔离：`BREWPING_HOME=/tmp/bp-p5-home` 生成 `device.json / pairing.json / instance.sock`；
@@ -95,8 +101,8 @@ CPU 随累计输出线性恶化。
 - ❌ **未验证**：面板内「启动交互会话」点击。尝试用 CGEvent（HID tap 与 postToPid）
   注入点击，`WKWebView` 未响应（关闭面板按钮同样无效），因此真实 OpenCode TUI 仅由
   `[集成]` mock 覆盖，**没有** GUI 内启动/输入/停止的真实点击证据；
-- ❌ 未验证：Cmd+W / 点窗口关闭 / 托盘「显示主窗口」恢复 / 窗口多次隐藏恢复。
-  `osascript` 因 Automation 权限被拒（-10004）；托盘菜单项可通过 AX 枚举但未逐项点击。
+- 窗口控制（Cmd+W / 托盘恢复 / Cmd+Q）已按上条实测通过；**未验证**：鼠标点窗口红绿灯、
+  窗口多次隐藏/恢复的极端序列、最大化/还原动画。
 
 ## F. macOS 生命周期
 
@@ -194,7 +200,7 @@ CPU 随累计输出线性恶化。
 | 5 | OpenCode GUI 稳定启动并显示 TUI | ❌ 面板可打开，但「启动会话」点击无法注入（WKWebView 忽略合成事件），TUI 仅 `[集成]` mock |
 | 6 | 输入与 Ready 状态一致 | ✅ `[代码]` 仅 Ready 可发送；UI 文案已修正；无 GUI 发送实测 |
 | 7 | Resize 与终端尺寸同步 | ✅ `[代码]` 按容器+字体测量；无 GUI 验证 |
-| 8 | 托盘/窗口/退出可靠 | ⚠️ 启动/单实例/托盘 Quit 已验证；Cmd+W、窗口恢复未验证 |
+| 8 | 托盘/窗口/退出可靠 | ✅ `[Finder GUI]` Cmd+W 隐藏且服务存活、托盘恢复、Cmd+Q/托盘退出均实测 |
 | 9 | HTTP/Bonjour 启动与恢复 | ✅ `[Finder GUI]` 启动；恢复见上一阶段单测 |
 | 10 | 旧用户数据兼容 | ✅ `[代码]`（未改身份/配对路径）；未用真实旧数据实测 |
 | 11 | Apple Silicon 原生构建 | ✅ `[原生构建]` |
