@@ -3,6 +3,12 @@
 //! 提供一个 PTY harness：负责 openpty / spawn / 独立 reader 线程（带分块时间戳）、
 //! writer、resize、优雅关闭。所有测试复用它，避免各写一套导致结论不可比。
 
+// Phase 3：Session Controller 架构（独立 Spike，非产品代码）。
+pub mod controller;
+pub mod platform;
+pub mod ready_detector;
+pub mod terminal_screen;
+
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::num::NonZero;
@@ -115,6 +121,17 @@ impl PtyHarness {
             pixel_width: 0,
             pixel_height: 0,
         })
+    }
+
+    /// 子进程 pid（portable-pty 的 process_id）。
+    pub fn child_pid(&self) -> u32 {
+        self.child.process_id().unwrap_or(0)
+    }
+
+    /// 前台进程组 leader（tcgetpgrp，Unix），供 ProcessSupervisor 用权威 pgid 构造终止器。
+    #[cfg(unix)]
+    pub fn process_group_leader(&self) -> Option<i32> {
+        self.master.process_group_leader()
     }
 
     /// 读取当前日志快照。

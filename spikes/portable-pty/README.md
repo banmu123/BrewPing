@@ -2,7 +2,8 @@
 
 > 独立实验（Spike），**不属于** Tauri 产品构建；依赖只在本包 `Cargo.toml` 声明。
 > 验证 `portable-pty` 能否在 Tauri 2 中承载 OpenCode 交互式 TUI。
-> 完整结论见 `docs/audits/BrewPing-Portable-PTY-Spike-2026-12-13.md`。
+> Phase 2 技术验证结论见 `docs/audits/BrewPing-Portable-PTY-Spike-2026-12-13.md`。
+> Phase 3 Session Controller 架构与行为验证见 `docs/audits/BrewPing-PTY-Session-Controller-Architecture-2026-12-13.md`。
 
 ## 依赖（精确固定）
 
@@ -24,13 +25,26 @@ tests/resize.rs         第四组：终端尺寸变化
 tests/process_lifecycle.rs 第五组：Ctrl+C 与进程树清理
 tests/thread_model.rs   第六组：Tokio/线程模型
 tests/perf.rs           第十三组：性能与稳定性
+
+# Phase 3：Session Controller 架构与行为
+src/terminal_screen.rs  TerminalScreen：vt100 封装 → ScreenSnapshot（业务层唯一输入）
+src/ready_detector.rs   ReadyDetector：仅依据屏幕快照的就绪状态机
+src/controller.rs       PtySessionController + SessionEvent + TerminalInput/CancelSession 分离
+src/platform/mod.rs     ProcessTreeTerminator trait + TerminateConfig/Outcome（进程管理）
+src/platform/unix.rs    Unix：真实 pgid + SIGTERM→超时→SIGKILL 进程组
+src/platform/windows.rs Windows：Job Object 契约（原生未实测）
+tests/ready_detector.rs   就绪检测 13+1 场景（确定性）
+tests/cancellation.rs     取消语义/状态机 11 场景（路径分离/幂等/竞态）
+tests/process_tree.rs     pgid/优雅/强制/幂等回收/PID 重用防护
+tests/opentui_fixtures.rs 脱敏 OpenTUI 序列稳定性（fixtures/mock_tui/*.seq）
+tests/stability.rs        20×启动退出 / 20×取消 / 20×强杀 / 10×resize / 5 并发
 ```
 
 ## 运行
 
 ```bash
 cd spikes/portable-pty
-cargo test                                   # 25 passed / 1 ignored
+cargo test                                   # 69 passed / 1 ignored（Phase 2 25 + Phase 3 44）
 cargo test -- --nocapture                    # 查看真实指标输出
 cargo fmt --check
 cargo check --target x86_64-pc-windows-msvc   # Windows 交叉类型检查（需该 target）
@@ -50,4 +64,5 @@ cargo test --test opencode_smoke -- --nocapture
 
 ## 判定
 
-**CONDITIONAL GO**：底层可靠、真实 OpenCode TUI 可用；前置条件（OpenTUI 序列稳定性、输入框态中断语义、真实多轮、Windows 原生）见报告 §15。本阶段不接入产品。
+**Phase 2 CONDITIONAL GO**：底层可靠、真实 OpenCode TUI 可用；前置条件见 Phase 2 报告 §15。
+**Phase 3**：Session Controller 原型 + 就绪检测（仅屏幕快照）+ 取消路径分离均通过行为验证；Windows 仍为契约（原生未实测）。可进入产品集成评审，但真实多轮与 Windows 原生仍缺。本阶段不接入产品。
