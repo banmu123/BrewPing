@@ -9,6 +9,8 @@ on:
       - fix/tauri-release-win-socket
       # Phase 5：Tauri macOS 产品就绪分支，push 即跑六个 job
       - feature/tauri-macos-product-readiness-20261213
+      # Phase 6A.1：PATH 跨平台修复分支（Windows PATH 语义必须真跑 Windows job）
+      - fix/runtime-path-cross-platform-20261213
   pull_request:
     branches: [main]
   workflow_dispatch:

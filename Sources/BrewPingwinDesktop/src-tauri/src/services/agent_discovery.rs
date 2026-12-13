@@ -257,48 +257,66 @@ fn check_common_locations(command: &str) -> Option<String> {
 /// 版本探测超时：GUI 启动路径上不能被一个卡住的 CLI 拖死。
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// 合并 PATH：`extra` 在前、`base` 在后，按**目录**去重且保序。
+/// 去重用的键：Windows 大小写不敏感、分隔符统一；Unix 原样。
+/// 只用于比较，**不替换**实际返回的路径（保留原始字符串）。
+fn path_key(p: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        p.to_string_lossy().replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string_lossy().to_string()
+    }
+}
+
+/// 合并 PATH：`extra` 在前、`base` 在后，按目录去重且保序。
 ///
-/// 纯函数，便于测试（不读环境变量、不碰文件系统）。
-pub(crate) fn merge_path_dirs(extra: &[String], base: &str) -> Vec<String> {
+/// ★ 跨平台：必须用 `std::env::split_paths` 解析，**不能** `base.split(':')` ——
+/// Windows 的 `C:\Program Files\nodejs;C:\...` 会被盘符冒号切碎。
+/// 内部用 PathBuf/OsString，避免为拼接做 lossy UTF-8 转换。
+pub(crate) fn merge_path_entries(
+    extra: &[std::path::PathBuf],
+    base: &std::ffi::OsStr,
+) -> Vec<std::path::PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for dir in extra.iter().map(|s| s.as_str()).chain(base.split(':')) {
-        let dir = dir.trim();
-        if dir.is_empty() {
+    for dir in extra.iter().cloned().chain(std::env::split_paths(base)) {
+        if dir.as_os_str().is_empty() {
             continue;
         }
-        if seen.insert(dir.to_string()) {
-            out.push(dir.to_string());
+        if seen.insert(path_key(&dir)) {
+            out.push(dir);
         }
     }
     out
 }
 
-/// GUI 进程真正使用的 PATH 字符串。
+/// GUI 进程真正使用的 PATH（OsString，交给子进程时不做编码转换）。
 ///
 /// 组成：`extra_path_dirs()`（nvm default bin → Homebrew → … → 其它 nvm 版本）
-/// 在前，当前进程 PATH 在后；只保留**实际存在的目录**（spec：只添加存在且可执行的目录）。
+/// 在前，当前进程 PATH 在后；只保留**实际存在的目录**。
 /// 不执行任何 shell 初始化脚本，因此 Finder 启动也可预测。
-pub(crate) fn runtime_path_env() -> String {
-    let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    build_runtime_path(&extra_path_dirs(), &base, |p| {
-        p.is_dir() && dir_is_searchable(p)
-    })
+pub(crate) fn runtime_path_env() -> std::ffi::OsString {
+    let base =
+        std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
+    let extra: Vec<std::path::PathBuf> = extra_path_dirs().into_iter().map(Into::into).collect();
+    build_runtime_path(&extra, &base, |p| p.is_dir() && dir_is_searchable(p))
 }
 
-/// 纯函数版：合并 + 去重 + 只保留 `keep` 认可的目录，拼成 PATH 字符串。
+/// 纯函数版：合并 + 去重 + 只保留 `keep` 认可的目录，用 `join_paths` 拼回。
 /// 测试可注入临时目录与自己的存在性判定，不依赖真实环境。
 pub(crate) fn build_runtime_path(
-    extra: &[String],
-    base: &str,
+    extra: &[std::path::PathBuf],
+    base: &std::ffi::OsStr,
     keep: impl Fn(&std::path::Path) -> bool,
-) -> String {
-    merge_path_dirs(extra, base)
+) -> std::ffi::OsString {
+    let filtered: Vec<std::path::PathBuf> = merge_path_entries(extra, base)
         .into_iter()
-        .filter(|dir| keep(std::path::Path::new(dir)))
-        .collect::<Vec<_>>()
-        .join(":")
+        .filter(|dir| keep(dir))
+        .collect();
+    // join_paths 在某个条目内部含分隔符时会失败：此时退回 base，至少不产生坏 PATH。
+    std::env::join_paths(filtered).unwrap_or_else(|_| base.to_os_string())
 }
 
 #[cfg(unix)]
@@ -310,19 +328,24 @@ fn dir_is_searchable(p: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-fn dir_is_searchable(_p: &std::path::Path) -> bool {
-    true
+fn dir_is_searchable(p: &std::path::Path) -> bool {
+    p.is_dir()
 }
 
-/// 用带超时的 `spawn` 跑探测命令，返回合并后的 stdout/stderr。
+/// 单条流最多读多少字节：防止某个 CLI 疯狂打日志把内存打爆。
+const MAX_PROBE_STREAM_BYTES: u64 = 16 * 1024;
+
+/// 用带超时的 `spawn` 跑探测命令，返回 `(是否成功退出, 合并输出)`。
 ///
-/// 用 `Child::try_wait` 轮询而不是 `wait_timeout` crate：少一个依赖，行为可测。
+/// - stdout/stderr 各由独立线程读取，**边跑边读**，避免管道写满导致子进程卡死；
+/// - 每条流最多读 16KiB（超出丢弃，不影响版本解析）；
+/// - 超时 / 读线程异常 → kill + wait，绝不无限等待；非 0 退出码不算成功。
 fn run_with_timeout(
     program: &str,
     args: &[&str],
-    path_env: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
     timeout: std::time::Duration,
-) -> Option<String> {
+) -> Option<(bool, String)> {
     use std::io::Read;
     use std::process::Stdio;
     let mut cmd = Command::new(program);
@@ -332,35 +355,58 @@ fn run_with_timeout(
     }
     hide_console(&mut cmd);
     let mut child = cmd.spawn().ok()?;
+
+    let read_bounded = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(MAX_PROBE_STREAM_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_thread = read_bounded(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err_thread = read_bounded(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10))
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None; // 超时：按"探测失败"处理，绝不阻塞 GUI
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return None; // 超时：按探测失败处理，绝不阻塞 GUI
             }
             Err(_) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
                 return None;
             }
         }
-    }
-    let mut out = String::new();
-    if let Some(mut so) = child.stdout.take() {
-        let _ = so.read_to_string(&mut out);
-    }
-    let mut err = String::new();
-    if let Some(mut se) = child.stderr.take() {
-        let _ = se.read_to_string(&mut err);
-    }
-    out.push_str(&err);
-    let text = out.trim().to_string();
-    (!text.is_empty()).then_some(text)
+    };
+
+    let mut out = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).to_string();
+    out.push_str(&String::from_utf8_lossy(
+        &err_thread.join().unwrap_or_default(),
+    ));
+    Some((success, out.trim().to_string()))
 }
 
 /// 判断探测输出是不是「运行时缺失」类错误（不能当版本号）。
@@ -377,11 +423,12 @@ fn looks_like_runtime_error(raw: &str) -> bool {
 pub(crate) fn probe_version_with_path(
     path: &str,
     args: &[&str],
-    path_env: &str,
+    path_env: &std::ffi::OsStr,
     timeout: std::time::Duration,
 ) -> Option<String> {
-    let raw = run_with_timeout(path, args, Some(path_env), timeout)?;
-    if looks_like_runtime_error(&raw) {
+    let (success, raw) = run_with_timeout(path, args, Some(path_env), timeout)?;
+    // 非 0 退出码不能算探测成功（CLI 失败时也常打印一些文本）。
+    if !success || looks_like_runtime_error(&raw) {
         return None;
     }
     let version = extract_version(&raw);
@@ -432,15 +479,15 @@ pub(crate) fn classify_probe(
 /// Node 运行时是否可用（用同一份 GUI PATH 探测）。
 pub(crate) fn node_runtime_available() -> bool {
     let path_env = runtime_path_env();
-    let Some(node) = which_in_path("node", &path_env) else {
+    let Some(node) = which_in_path("node", path_env.as_os_str()) else {
         return false;
     };
     probe_version_with_path(&node, &["--version"], &path_env, VERSION_PROBE_TIMEOUT).is_some()
 }
 
-fn which_in_path(command: &str, path_env: &str) -> Option<String> {
+fn which_in_path(command: &str, path_env: &std::ffi::OsStr) -> Option<String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    which::which_in(command, Some(path_env.to_string()), cwd)
+    which::which_in(command, Some(path_env.to_os_string()), cwd)
         .ok()
         .map(|p| p.to_string_lossy().to_string())
 }
@@ -1098,33 +1145,148 @@ mod tests {
         path
     }
 
-    // TC-6A-01  PATH 已包含 Node 目录时不会重复追加
+    // TC-6A-01  PATH 已包含 Node 目录时不会重复追加（用 split_paths 语义）
     #[test]
     fn merge_path_dedupes_existing_node_dir() {
-        let merged = merge_path_dirs(
-            &["/opt/homebrew/bin".into(), "/usr/bin".into()],
-            "/opt/homebrew/bin:/usr/bin:/bin",
-        );
-        assert_eq!(merged, vec!["/opt/homebrew/bin", "/usr/bin", "/bin"]);
+        let base = std::env::join_paths(["/opt/homebrew/bin", "/usr/bin", "/bin"]).unwrap();
+        let extra = vec![
+            std::path::PathBuf::from("/opt/homebrew/bin"),
+            std::path::PathBuf::from("/usr/bin"),
+        ];
+        let merged = merge_path_entries(&extra, &base);
+        let rendered: Vec<String> = merged
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(rendered, vec!["/opt/homebrew/bin", "/usr/bin", "/bin"]);
     }
 
     // TC-6A-02  Finder 式精简 PATH：补上存在的 Node 目录，跳过不存在的
     #[test]
     fn build_runtime_path_adds_only_existing_dirs() {
         let a = tmpdir("exists-a");
-        let b = tmpdir("missing-b"); // 故意删掉
+        let b = tmpdir("missing-b");
         std::fs::remove_dir_all(&b).unwrap();
+        let extra = vec![a.clone(), b.clone()];
+        let base = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let path = build_runtime_path(&extra, &base, |p| p.is_dir());
+        let rendered = path.to_string_lossy().to_string();
+        assert!(rendered.starts_with(&a.to_string_lossy().to_string()));
+        assert!(rendered.contains("/usr/bin"));
+        assert!(!rendered.contains(&b.to_string_lossy().to_string()));
+    }
+
+    // ─── Phase 6A.1：Windows PATH 语义（只在 Windows runner 真实编译/运行）───
+
+    // TC-6A1-W01  盘符冒号不能被当分隔符
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_letter_is_not_split() {
+        let base = std::ffi::OsStr::new(r"C:\Program Files\nodejs;C:\Windows\System32");
+        let merged = merge_path_entries(&[], base);
+        assert_eq!(merged.len(), 2, "必须是 2 个目录，而不是被盘符冒号切碎");
+        assert_eq!(merged[0].to_string_lossy(), r"C:\Program Files\nodejs");
+    }
+
+    // TC-6A1-W02  分号解析 + 空格保留
+    #[cfg(windows)]
+    #[test]
+    fn windows_semicolon_and_spaces_preserved() {
+        let base = std::ffi::OsStr::new(r"C:\Program Files\nodejs;C:\Tools\My App");
+        let merged = merge_path_entries(&[], base);
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].to_string_lossy().contains("Program Files"));
+        assert!(merged[1].to_string_lossy().contains("My App"));
+    }
+
+    // TC-6A1-W03  多目录拼接（join_paths 回写后仍可正确 split）
+    #[cfg(windows)]
+    #[test]
+    fn windows_join_roundtrip() {
         let extra = vec![
-            a.to_string_lossy().to_string(),
-            b.to_string_lossy().to_string(),
+            std::path::PathBuf::from(r"C:\nodejs"),
+            std::path::PathBuf::from(r"C:\Users\User\scoop\shims"),
         ];
-        let path = build_runtime_path(&extra, "/usr/bin:/bin", |p| p.is_dir());
-        assert!(path.starts_with(&a.to_string_lossy().to_string()));
-        assert!(path.contains("/usr/bin"));
+        let base = std::ffi::OsStr::new(r"C:\Windows\System32;C:\Windows");
+        let joined = build_runtime_path(&extra, base, |_| true);
+        let parts: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].to_string_lossy(), r"C:\nodejs");
+    }
+
+    // TC-6A1-W04  非 ASCII 用户目录保留
+    #[cfg(windows)]
+    #[test]
+    fn windows_non_ascii_path_preserved() {
+        let extra = vec![std::path::PathBuf::from(
+            r"C:\Users\张三\AppData\Roaming\npm",
+        )];
+        let base = std::ffi::OsStr::new(r"C:\Windows\System32");
+        let joined = build_runtime_path(&extra, base, |_| true);
+        let rendered = joined.to_string_lossy();
         assert!(
-            !path.contains(&b.to_string_lossy().to_string()),
-            "不存在的目录必须剔除"
+            rendered.contains("张三"),
+            "非 ASCII 路径不得丢失：{rendered}"
         );
+    }
+
+    // TC-6A1-W05  大小写不敏感去重，且保留原始写法
+    #[cfg(windows)]
+    #[test]
+    fn windows_dedupe_is_case_insensitive() {
+        let extra = vec![std::path::PathBuf::from(r"C:\Tools\Node")];
+        let base = std::ffi::OsStr::new(r"c:\tools\node;C:\Windows");
+        let merged = merge_path_entries(&extra, base);
+        assert_eq!(merged.len(), 2, "大小写不同应视为同一目录");
+        assert_eq!(
+            merged[0].to_string_lossy(),
+            r"C:\Tools\Node",
+            "保留最先出现的原始写法"
+        );
+    }
+
+    // TC-6A1-W06  原始 PATH 与扩展 PATH 都保留
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_original_and_extra() {
+        let extra = vec![std::path::PathBuf::from(r"C:\nodejs")];
+        let base = std::ffi::OsStr::new(r"C:\Windows\System32");
+        let joined = build_runtime_path(&extra, base, |_| true);
+        let rendered = joined.to_string_lossy();
+        assert!(rendered.contains(r"C:\nodejs"));
+        assert!(rendered.contains(r"C:\Windows\System32"));
+    }
+
+    // TC-6A1-W07  子进程能拿到有效 PATH（真实 spawn cmd）
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_process_receives_path() {
+        use std::process::Command;
+        let path = runtime_path_env();
+        let out = Command::new("cmd")
+            .args(["/C", "echo %PATH%"])
+            .env("PATH", &path)
+            .output()
+            .expect("spawn cmd");
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        assert!(out.status.success());
+        assert!(!text.trim().is_empty(), "子进程 PATH 不应为空");
+        assert!(text.contains("windows"), "应包含系统目录：{text}");
+    }
+
+    // TC-6A1-W08  非 0 退出码不得当作探测成功
+    #[cfg(unix)]
+    #[test]
+    fn non_zero_exit_is_not_success() {
+        let dir = tmpdir("exit1");
+        let bin = write_script(&dir, "fake", "#!/bin/sh\necho '1.2.3'\nexit 1\n");
+        let out = probe_version_with_path(
+            &bin.to_string_lossy(),
+            &[],
+            std::ffi::OsStr::new(&dir.to_string_lossy().to_string()),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(out.is_none(), "退出码非 0 不能返回版本");
     }
 
     // TC-6A-03  NVM 多版本：default 别名优先，其余 semver 降序
@@ -1154,7 +1316,7 @@ mod tests {
         let out = probe_version_with_path(
             &codex.to_string_lossy(),
             &["--version"],
-            &dir.to_string_lossy(), // PATH 里没有 node
+            std::ffi::OsStr::new(&dir.to_string_lossy().to_string()), // PATH 里没有 node
             std::time::Duration::from_secs(2),
         );
         assert!(out.is_none(), "错误文本不能当版本号：{out:?}");
@@ -1177,7 +1339,7 @@ mod tests {
         let out = probe_version_with_path(
             &codex.to_string_lossy(),
             &["--version"],
-            &dir.to_string_lossy(),
+            std::ffi::OsStr::new(&dir.to_string_lossy().to_string()),
             std::time::Duration::from_secs(2),
         );
         assert_eq!(out.as_deref(), Some("0.44.0"));
@@ -1193,7 +1355,7 @@ mod tests {
         let out = probe_version_with_path(
             &slow.to_string_lossy(),
             &[],
-            &dir.to_string_lossy(),
+            std::ffi::OsStr::new(&dir.to_string_lossy().to_string()),
             std::time::Duration::from_millis(200),
         );
         assert!(out.is_none());
@@ -1213,7 +1375,7 @@ mod tests {
         assert!(probe_version_with_path(
             &bin.to_string_lossy(),
             &[],
-            &dir.to_string_lossy(),
+            std::ffi::OsStr::new(&dir.to_string_lossy().to_string()),
             std::time::Duration::from_secs(2),
         )
         .is_none());
