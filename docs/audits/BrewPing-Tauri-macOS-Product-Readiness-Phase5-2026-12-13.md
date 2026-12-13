@@ -75,7 +75,7 @@ CPU 随累计输出线性恶化。
 - `[集成]` e2e_11：取消后 `active_snapshot()` 为 None（不会把死会话显示成运行中）；
 - `[代码]` 前端 WebView reload 走同一 mount 查询路径（无单独 reload 测试，见 N）。
 
-## E. GUI / Tauri 真实验收（有限）
+## E. GUI / Tauri 真实验收（补充实测，2026-12-13 晚）
 
 - `[原生构建]` `.app` 构建成功（27MB，Bundle ID `com.brewping.desktop.p0test`，最低 13.0）；
 - 🚨 发现并修复 Phase 4 的阻断：`Cargo.toml` 因新增测试用 `[[bin]] pty-mock-tui`
@@ -86,8 +86,17 @@ CPU 随累计输出线性恶化。
 - `[Finder GUI]` 数据隔离：`BREWPING_HOME=/tmp/bp-p5-home` 生成 `device.json / pairing.json / instance.sock`；
 - ⚠️ 一次启动因 `launchctl setenv` 权限被拒而落回真实 `~/.brewping`：**只读未写**
   （已核对最近 2 小时无文件修改），随即停止；后续改用 Info.plist `LSEnvironment` 注入测试环境。
-- ❌ 未验证：Cmd+Q / 托盘 Quit / 关闭窗口隐藏 / 托盘恢复。`osascript` 因 Automation
-  权限被拒（-10004），无法驱动菜单与窗口；属于**未验证**，不是通过。
+- `[Finder GUI]` **托盘 Quit 实测通过**：用辅助功能 API 按托盘菜单「退出」→ 进程数归 0、
+  18893 端口关闭；再次启动后 `/api/status` online，`device.json` 的 deviceId 前后一致
+  （`bp_mac_cada595b`），说明退出清理与数据兼容成立；
+- `[Finder GUI]` 交互终端面板可打开：真实窗口截图确认标题「OpenCode 交互终端（实验）」、
+  状态「会话未启动」、新文案「点「发送」写入终端并回车（等同在 OpenCode 中提交给模型）」、
+  「启动交互会话」按钮（说明 Phase 5 的输入语义/恢复提示已进入真实 UI）；
+- ❌ **未验证**：面板内「启动交互会话」点击。尝试用 CGEvent（HID tap 与 postToPid）
+  注入点击，`WKWebView` 未响应（关闭面板按钮同样无效），因此真实 OpenCode TUI 仅由
+  `[集成]` mock 覆盖，**没有** GUI 内启动/输入/停止的真实点击证据；
+- ❌ 未验证：Cmd+W / 点窗口关闭 / 托盘「显示主窗口」恢复 / 窗口多次隐藏恢复。
+  `osascript` 因 Automation 权限被拒（-10004）；托盘菜单项可通过 AX 枚举但未逐项点击。
 
 ## F. macOS 生命周期
 
@@ -100,7 +109,15 @@ CPU 随累计输出线性恶化。
 
 - `[代码]` Agent 发现沿用既有实现；本阶段未改 PATH/NVM 处理；
 - `[集成]` 交互式 PTY 用后端注入的 mock 二进制完成闭环（用户不能指定路径）；
-- ❌ 未验证：真实 Finder 启动下 OpenCode/Claude/Codex/pi 的 PATH/NVM 发现（需要真实安装环境与 GUI 操作）。
+- `[Finder GUI]` **真实 Finder 环境实测（重要发现）**：通过 LaunchServices 启动后
+  用 `/api/agents` 检查（隔离 home，Bearer 令牌来自测试 `pairing.json`）：
+  - OpenCode：`installed=true, version=1.18.11`（GUI 环境能发现）；
+  - **Codex CLI：`installed=true`，但 `version="env: node: No such file or directory"`**
+    —— 二进制 shim 找到了，但 GUI 进程 PATH 里没有 node，版本探测失败；
+  - Claude Code / pi：未安装（符合本机实际）。
+  这正是 spec 警告的「Finder 启动不继承终端 PATH/NVM」问题：**当前版本会把探测错误
+  文本当成 version 显示**，虽然不会虚报成功，但也没有给出可操作的安装引导。
+  本轮**未修复**（属于 env_setup 的独立改动），记录为 Phase 6 待办。
 
 ## H. Apple Silicon / Intel
 
@@ -139,8 +156,10 @@ CPU 随累计输出线性恶化。
 
 - 本阶段改动已通过：`cargo test --locked`（400 lib + 12 e2e + 7 posix）、
   `cargo check --all-targets`、`cargo build --release`、`npm ci / tsc / vite build`；
-- `[CI]` 分支已推送以触发 GitHub Actions（新增分支触发规则），结果以 Actions 为准；
-  Windows job 预期仍为 headless（交互式 PTY 在 Windows 返回 Unsupported）。
+- `[CI]` CI #178（c01b403）结果：Swift core ✅、iOS+watchOS ✅、Android ✅、
+  Repository hygiene ✅、**macOS desktop (Tauri) ✅**；Windows job 查询时仍在运行。
+  本轮改动在 CI 的 macOS Tauri job 上真实编译并通过测试（不是只在本机）。
+- Windows：交互式 PTY 仍返回 `UnsupportedPlatform` + headless，符合本阶段边界。
 
 ## N. 未验证事项（明确清单）
 
@@ -152,7 +171,9 @@ CPU 随累计输出线性恶化。
 6. DMG 安装体验、卸载重装、数据保留；
 7. 正式签名/公证/Gatekeeper；
 8. 自动更新（pubkey/Secrets）；
-9. iPhone/Watch 真机对联。
+9. iPhone/Watch 真机对联；
+10. GUI 内启动/停止交互会话（WKWebView 不响应合成点击）；
+11. Finder 环境下 Codex 的 node PATH 问题（实测 `env: node: No such file...`，未修复）。
 
 ## O. 下一阶段建议
 
@@ -170,10 +191,10 @@ CPU 随累计输出线性恶化。
 | 2 | Stop 不错误报告成功 | ✅ `[集成]` 失败可重试、组残留判 Failed |
 | 3 | 进程组终止有真实 leader/descendant 验证 | ✅ `[集成]` ps6/ps7 |
 | 4 | Session 可恢复、无不可管理后台 PTY | ✅ `[集成]` e2e_10/11 |
-| 5 | OpenCode GUI 稳定启动并显示 TUI | ❌ 仅 mock 集成，无 GUI 实测 |
-| 6 | 输入与 Ready 状态一致 | ✅ `[代码]` 仅 Ready 可发送；无 GUI 点击验证 |
+| 5 | OpenCode GUI 稳定启动并显示 TUI | ❌ 面板可打开，但「启动会话」点击无法注入（WKWebView 忽略合成事件），TUI 仅 `[集成]` mock |
+| 6 | 输入与 Ready 状态一致 | ✅ `[代码]` 仅 Ready 可发送；UI 文案已修正；无 GUI 发送实测 |
 | 7 | Resize 与终端尺寸同步 | ✅ `[代码]` 按容器+字体测量；无 GUI 验证 |
-| 8 | 托盘/窗口/退出可靠 | ⚠️ 部分（启动/单实例已验证；退出交互未验证） |
+| 8 | 托盘/窗口/退出可靠 | ⚠️ 启动/单实例/托盘 Quit 已验证；Cmd+W、窗口恢复未验证 |
 | 9 | HTTP/Bonjour 启动与恢复 | ✅ `[Finder GUI]` 启动；恢复见上一阶段单测 |
 | 10 | 旧用户数据兼容 | ✅ `[代码]`（未改身份/配对路径）；未用真实旧数据实测 |
 | 11 | Apple Silicon 原生构建 | ✅ `[原生构建]` |
