@@ -14,8 +14,9 @@ import Foundation
 ///  3. **防重放**：写操作额外要求 `X-BrewPing-Timestamp` + `X-BrewPing-Nonce`，
 ///     时间窗 120 秒，nonce 不可重复使用。
 ///
-/// token 是 32 字节系统随机数，落在 `~/.brewping/pairing.json`（权限 0600）。
-/// 没有引入任何自研加密算法，因此 `ITSAppUsesNonExemptEncryption = false` 仍然成立。
+/// 新配对获得 bp1.<credentialId>.<secret>；32 字节随机 secret 仅返回一次，文件只存 SHA-256。
+/// 旧共享令牌迁移为独立的 legacy 授权。设备管理只允许桌面进程内调用。
+/// 持久化文件权限为 0600；哈希使用系统 CryptoKit，不自研密码学。
 public final class PairingStore {
     public static let shared = PairingStore()
 
@@ -34,6 +35,9 @@ public final class PairingStore {
         case token(String)
         case invalidCode
         case rateLimited(retryAfter: TimeInterval)
+        case deviceLimit
+        case invalidMetadata
+        case storageUnavailable
     }
 
     /// 配对码防暴力尝试策略。
@@ -61,7 +65,7 @@ public final class PairingStore {
     }
 
     private let lock = NSLock()
-    private let token: String
+    private let credentials: DeviceCredentialStore?
     private let clock: () -> Date
     private let policy: RateLimitPolicy
     private var pairingCode: String?
@@ -88,7 +92,7 @@ public final class PairingStore {
     private var globalBlockedUntil: Date?
 
     private convenience init() {
-        self.init(token: PairingStore.loadOrCreateToken())
+        self.init(fileURL: Self.fileURL)
     }
 
     /// 测试专用初始化：直接注入 token / 时钟 / 策略，**不读也不写** `~/.brewping`。
@@ -98,9 +102,41 @@ public final class PairingStore {
         clock: @escaping () -> Date = { Date() },
         policy: RateLimitPolicy = RateLimitPolicy()
     ) {
-        self.token = token
+        self.credentials = DeviceCredentialStore(legacyToken: token, clock: clock)
         self.clock = clock
         self.policy = policy
+    }
+
+    init(fileURL: URL, clock: @escaping () -> Date = Date.init, policy: RateLimitPolicy = RateLimitPolicy()) {
+        self.clock = clock
+        self.policy = policy
+        // An unreadable/corrupt store never silently regenerates credentials.
+        self.credentials = try? DeviceCredentialStore(fileURL: fileURL, clock: clock)
+    }
+
+    public func pairedDevices() throws -> PairedDevicesSnapshot {
+        guard let credentials else { throw DeviceCredentialStore.Failure.storageUnavailable }
+        return try credentials.snapshot()
+    }
+
+    @discardableResult
+    public func revokeDevice(_ id: String) throws -> Bool {
+        guard let credentials else { throw DeviceCredentialStore.Failure.storageUnavailable }
+        return try credentials.revoke(id)
+    }
+
+    @discardableResult
+    public func renameDevice(_ id: String, name: String) throws -> Bool {
+        guard let credentials else { throw DeviceCredentialStore.Failure.storageUnavailable }
+        return try credentials.rename(id, name: name)
+    }
+
+    public func revokeAllDevices() throws {
+        lock.lock(); defer { lock.unlock() }
+        guard let credentials else { throw DeviceCredentialStore.Failure.storageUnavailable }
+        try credentials.revokeAll()
+        pairingCode = nil
+        pairingCodeIssuedAt = nil
     }
 
     // MARK: - Pairing code
@@ -144,7 +180,7 @@ public final class PairingStore {
     ///
     /// - Parameter source: 对端地址（内核提供的连接信息，非请求头）。用于失败限速分桶；
     ///   传 nil 时所有无来源的请求（如中继隧道）共用同一个桶。
-    func exchange(code input: String, source: String? = nil) -> ExchangeResult {
+    func exchange(code input: String, source: String? = nil, deviceName: String = "Unknown device", platform: String = "unknown") -> ExchangeResult {
         lock.lock(); defer { lock.unlock() }
         let now = clock()
 
@@ -167,11 +203,16 @@ public final class PairingStore {
             return .invalidCode
         }
 
-        self.pairingCode = nil
-        self.pairingCodeIssuedAt = nil
-        // 配对成功即清掉该来源的失败记录：正常用户偶尔手滑不该带着惩罚。
-        failuresBySource.removeValue(forKey: Self.sourceKey(source))
-        return .token(token)
+        guard let credentials else { return .storageUnavailable }
+        do {
+            let issued = try credentials.issue(name: deviceName, platform: platform, address: source)
+            self.pairingCode = nil
+            self.pairingCodeIssuedAt = nil
+            failuresBySource.removeValue(forKey: Self.sourceKey(source))
+            return .token(issued.token)
+        } catch DeviceCredentialStore.Failure.deviceLimit { return .deviceLimit }
+        catch DeviceCredentialStore.Failure.invalidMetadata { return .invalidMetadata }
+        catch { return .storageUnavailable }
     }
 
     // MARK: - Rate limiting
@@ -264,9 +305,14 @@ public final class PairingStore {
         }
         let presented = String(header.dropFirst("Bearer ".count))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard PairingStore.constantTimeEquals(presented, token) else {
-            return .denied(status: 401, error: "invalid token")
+        guard let credentials else {
+            return .denied(status: 503, error: DeviceCredentialStore.Failure.storageUnavailable.message)
         }
+        let identity: String
+        do { identity = try credentials.authorize(presented, address: request.remoteAddress) }
+        catch let failure as DeviceCredentialStore.Failure {
+            return .denied(status: failure == .storageUnavailable ? 503 : 401, error: failure.message)
+        } catch { return .denied(status: 503, error: DeviceCredentialStore.Failure.storageUnavailable.message) }
 
         // 只读请求不校验时间戳/nonce：GET 不产生副作用，重放无害，
         // 而 iOS 侧的 Watch 链路会频繁轮询状态，加 nonce 只会徒增开销。
@@ -286,9 +332,10 @@ public final class PairingStore {
 
         lock.lock()
         pruneNoncesLocked()
-        let replayed = seenNonces[nonce] != nil
+        let nonceKey = identity + ":" + nonce
+        let replayed = seenNonces[nonceKey] != nil
         if !replayed {
-            seenNonces[nonce] = Date()
+            seenNonces[nonceKey] = Date()
         }
         lock.unlock()
 
@@ -308,42 +355,8 @@ public final class PairingStore {
 
     // MARK: - Token persistence
 
-    private struct Stored: Codable {
-        var token: String
-        var createdAt: Date
-    }
-
     private static var fileURL: URL {
         SessionManager.shared.directory.appendingPathComponent("pairing.json")
-    }
-
-    private static func loadOrCreateToken() -> String {
-        let url = fileURL
-        if let data = try? Data(contentsOf: url),
-           let stored = try? JSONDecoder().decode(Stored.self, from: data),
-           stored.token.count >= 32 {
-            return stored.token
-        }
-        let token = randomToken()
-        let stored = Stored(token: token, createdAt: Date())
-        if let data = try? JSONEncoder().encode(stored) {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try? data.write(to: url, options: [.atomic])
-            // 只有当前用户可读：token 等价于这台 Mac 的命令执行权限。
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: url.path
-            )
-        }
-        return token
-    }
-
-    /// 32 字节系统随机数（`UInt8.random` 走系统 CSPRNG）。
-    private static func randomToken() -> String {
-        (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
     /// 定长比较，避免按字节提前返回泄露 token 前缀。

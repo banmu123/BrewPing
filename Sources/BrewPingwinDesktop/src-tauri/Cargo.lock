@@ -255,12 +255,14 @@ name = "brewping-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "dirs",
  "dunce",
  "env_logger",
  "futures",
+ "getrandom 0.3.4",
  "hostname",
  "local-ip-address",
  "log",
@@ -269,6 +271,8 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-shell",

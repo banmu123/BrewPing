@@ -21,7 +21,8 @@ use super::command_runner;
 use super::conversation_store::ConversationStore;
 use super::device_identity::DeviceIdentity;
 use super::model_prefs::ModelPrefs;
-use super::pairing_store::{AuthDecision, PairingStore};
+use super::pairing_store::{AuthDecision, PairingStore, ExchangeFailure};
+use super::device_credentials::CredentialError;
 use super::terminal_state::{OutputType, TerminalManager};
 use super::workdir_prefs::WorkdirPrefs;
 
@@ -233,8 +234,9 @@ struct PairBody {
     #[serde(default)]
     code: String,
     #[serde(default, rename = "deviceName")]
-    #[allow(dead_code)]
     device_name: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,16 +320,30 @@ pub struct SuccessResponse {
 ///  2. `GET /api/status` —— 只读健康检查，桌面端自己也用它判活，
 ///     不泄露命令内容，因此保持公开。
 /// 其余全部要求 `Authorization: Bearer <token>`，写操作还要 timestamp + nonce。
+#[derive(Clone, Copy)]
+pub(crate) struct LocalProcessRequest;
+
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    if path == "/api/devices" || path.starts_with("/api/devices/") {
+        // No HTTP header, loopback address, or absent peer address sets this marker.
+        if req.extensions().get::<LocalProcessRequest>().is_none() {
+            return json_response(403, serde_json::json!({ "success": false, "error": "device management is local-process only" }));
+        }
+        return next.run(req).await;
+    }
     let is_public = (method == "POST" && path == "/api/pair")
         || (method == "GET" && path == "/api/status");
 
     if !is_public {
         if let AuthDecision::Denied { status, error } = state.pairing.authorize(&method, req.headers())
         {
-            return json_response(status, serde_json::json!({ "success": false, "error": error }));
+            let mut body = serde_json::json!({ "success": false, "error": error });
+            for reason in [CredentialError::InvalidToken, CredentialError::DeviceRevoked, CredentialError::StorageUnavailable] {
+                if reason.message() == error { body["reason"] = reason.reason().into(); break; }
+            }
+            return json_response(status, body);
         }
     }
     next.run(req).await
@@ -336,6 +352,9 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
 /// Build the axum router with all API routes.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/api/devices", get(handle_devices))
+        .route("/api/devices/revoke-all", post(handle_revoke_all_devices))
+        .route("/api/devices/{id}", axum::routing::delete(handle_revoke_device).patch(handle_rename_device))
         .route("/api/status", get(handle_status))
         .route("/api/agents", get(handle_agents))
         .route("/api/agents/default", post(handle_set_default_agent))
@@ -1006,7 +1025,7 @@ async fn handle_discovery_refresh(
 /// POST /api/pair —— 用 6 位配对码换取长期 token。
 ///
 /// 请求：`{"code": "123456", "deviceName": "iPhone"}`
-/// 响应：`{"success": true, "token": "<64 位 hex>", "deviceId": "...", "deviceName": "..."}`
+/// 响应：`{"success": true, "token": "<bp1.credentialId.secret>", "deviceId": "...", "deviceName": "..."}`
 ///
 /// 注意：这是**唯一**不需要鉴权头的业务接口（见 `auth_middleware`）。
 async fn handle_pair(State(state): State<AppState>, Json(body): Json<PairBody>) -> Response {
@@ -1022,14 +1041,10 @@ async fn handle_pair(State(state): State<AppState>, Json(body): Json<PairBody>) 
 
     // 配对码一次性且 10 分钟过期：换不到就说明码错了或已失效，
     // 不区分这两种情况，避免给暴力枚举提供反馈。
-    let Some(token) = state.pairing.exchange(&body.code) else {
-        return json_response(
-            401,
-            serde_json::json!({
-                "success": false,
-                "error": "invalid or expired pairing code"
-            }),
-        );
+    let issued = match state.pairing.exchange_device(&body.code, body.device_name.as_deref().unwrap_or("Unknown device"), body.platform.as_deref().unwrap_or("unknown"), None) {
+        Ok(issued) => issued,
+        Err(ExchangeFailure::InvalidCode) => return json_response(401, serde_json::json!({ "success": false, "error": "invalid or expired pairing code" })),
+        Err(ExchangeFailure::Credential(error)) => return credential_error(error),
     };
 
     // 配对码此刻已被消费（一次性）。UI 层靠这条通知得知「有设备配对成功」，
@@ -1041,11 +1056,52 @@ async fn handle_pair(State(state): State<AppState>, Json(body): Json<PairBody>) 
         200,
         serde_json::json!({
             "success": true,
-            "token": token,
+            "token": issued.token,
+            "credentialId": issued.id,
             "deviceId": state.identity.device_id,
             "deviceName": super::device_identity::get_device_name(),
         }),
     )
+}
+
+fn credential_error(error: CredentialError) -> Response {
+    let status = match error {
+        CredentialError::DeviceLimit => 409,
+        CredentialError::InvalidMetadata => 400,
+        _ => 503,
+    };
+    json_response(status, serde_json::json!({ "success": false, "error": error.message(), "reason": error.reason() }))
+}
+
+async fn handle_devices(State(state): State<AppState>) -> Response {
+    match state.pairing.paired_devices() {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(error) => credential_error(error),
+    }
+}
+
+async fn handle_revoke_device(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.pairing.revoke_device(&id) {
+        Ok(found) => json_response(if found { 200 } else { 404 }, serde_json::json!({ "success": found })),
+        Err(error) => credential_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameDeviceBody { name: String }
+
+async fn handle_rename_device(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<RenameDeviceBody>) -> Response {
+    match state.pairing.rename_device(&id, &body.name) {
+        Ok(found) => json_response(if found { 200 } else { 404 }, serde_json::json!({ "success": found })),
+        Err(error) => credential_error(error),
+    }
+}
+
+async fn handle_revoke_all_devices(State(state): State<AppState>) -> Response {
+    match state.pairing.revoke_all_devices() {
+        Ok(()) => json_response(200, serde_json::json!({ "success": true })),
+        Err(error) => credential_error(error),
+    }
 }
 
 // ─── Approval (授权确认) ─────────────────────────────────────────────────────
@@ -1400,6 +1456,10 @@ mod tests {
         body: Option<&str>,
         authorized: bool,
     ) -> (u16, String) {
+        request_with_credential(port, method, path, body, if authorized { Some(TEST_TOKEN) } else { None }, "")
+    }
+
+    fn request_with_credential(port: u16, method: &str, path: &str, body: Option<&str>, token: Option<&str>, extra_headers: &str) -> (u16, String) {
         let payload = body.unwrap_or("");
         // 🚨 整套测试并发跑时，Windows 上偶发 connect 超时（WSAETIMEDOUT 10060）——
         //    单个用例隔离跑 5/5 稳定，说明是 socket 资源竞争，不是产品缺陷。
@@ -1422,13 +1482,13 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
 
-        let auth_headers = if authorized {
+        let auth_headers = if let Some(token) = token {
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("系统时间早于 UNIX 纪元")
                 .as_secs();
             format!(
-                "Authorization: Bearer {TEST_TOKEN}\r\nX-BrewPing-Timestamp: {timestamp}\r\nX-BrewPing-Nonce: {}\r\n",
+                "Authorization: Bearer {token}\r\nX-BrewPing-Timestamp: {timestamp}\r\nX-BrewPing-Nonce: {}\r\n",
                 uuid::Uuid::new_v4()
             )
         } else {
@@ -1436,7 +1496,7 @@ mod tests {
         };
 
         let raw_req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_headers}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.as_bytes().len()
         );
         stream.write_all(raw_req.as_bytes()).unwrap();
@@ -1974,7 +2034,8 @@ mod tests {
         assert_eq!(code, 200);
         let v = json(&raw);
         assert_eq!(v["success"], true);
-        assert_eq!(v["token"], TEST_TOKEN);
+        assert!(v["token"].as_str().unwrap().starts_with("bp1.dev_"));
+        assert!(v["credentialId"].as_str().unwrap().starts_with("dev_"));
         assert_eq!(v["deviceId"], "bp_win_00000000");
         assert!(
             !v["deviceName"].as_str().unwrap().is_empty(),
@@ -1999,6 +2060,44 @@ mod tests {
         // 一次性：同一个码不能重复兑换
         let (code, _) = request_anonymous(srv.port, "POST", "/api/pair", Some(&body));
         assert_eq!(code, 401, "配对码必须一次性");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn device_management_rejects_network_and_forged_local_headers() {
+        let srv = spawn_server().await;
+        for (method, path) in [("GET", "/api/devices"), ("DELETE", "/api/devices/legacy"), ("POST", "/api/devices/revoke-all")] {
+            let (status, _) = request_with_credential(srv.port, method, path, None, Some(TEST_TOKEN), "X-BrewPing-Local-Process: true\r\n");
+            assert_eq!(status, 403, "loopback and forged headers must not confer local-process authority");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn selective_device_revocation_roundtrip() {
+        let srv = spawn_server().await;
+        let mut issued = vec![];
+        for name in ["A", "B"] {
+            let code = srv.state.pairing.issue_pairing_code();
+            let body = serde_json::json!({"code": code, "deviceName": name, "platform": "ios"}).to_string();
+            let (status, raw) = request_anonymous(srv.port, "POST", "/api/pair", Some(&body));
+            assert_eq!(status, 200);
+            let value = json(&raw);
+            assert_eq!(value["deviceId"], "bp_win_00000000");
+            issued.push(value);
+        }
+        assert_ne!(issued[0]["token"], issued[1]["token"]);
+        let response = handle_devices(State(srv.state.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(metadata["devices"].as_array().unwrap().len(), 2);
+        assert!(!String::from_utf8_lossy(&body).contains("secretHash"));
+        let id = issued[0]["credentialId"].as_str().unwrap().to_owned();
+        let response = handle_revoke_device(State(srv.state.clone()), Path(id)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (status, raw) = request_with_credential(srv.port, "GET", "/api/agents", None, issued[0]["token"].as_str(), "");
+        assert_eq!(status, 401);
+        assert_eq!(json(&raw)["reason"], "device_revoked");
+        let (status, _) = request_with_credential(srv.port, "GET", "/api/agents", None, issued[1]["token"].as_str(), "");
+        assert_eq!(status, 200);
     }
 
     // ─── 授权模式 / 待确认队列（对齐 macOS ApprovalGate） ─────────────────────

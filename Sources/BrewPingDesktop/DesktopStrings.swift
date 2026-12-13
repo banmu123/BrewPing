@@ -107,6 +107,17 @@ public enum LKey: String, CaseIterable {
     case setService = "set.service"
     case setLanHint = "set.lanHint"
     case setPairing = "set.pairing"
+    case devicesTitle = "devices.title"
+    case devicesHint = "devices.hint"
+    case devicesEmpty = "devices.empty"
+    case devicesLegacy = "devices.legacy"
+    case devicesLegacyHint = "devices.legacyHint"
+    case devicesRevoke = "devices.revoke"
+    case devicesRevokeAll = "devices.revokeAll"
+    case devicesRevoked = "devices.revoked"
+    case devicesError = "devices.error"
+    case devicesConfirm = "devices.confirm"
+    case devicesCancel = "devices.cancel"
     case setExpiry = "set.expiry"
     case setScanHint = "set.scanHint"
     case setWaitingNet = "set.waitingNet"
@@ -527,6 +538,17 @@ public enum DesktopStrings {
         .setService: "服务状态",
         .setLanHint: "iPhone / Apple Watch 通过同一局域网访问上面的地址；手机端 App 扫下方二维码即可配对。",
         .setPairing: "配对",
+        .devicesTitle: "已授权的设备",
+        .devicesHint: "这些设备可以在本机执行命令。撤销只影响所选设备。",
+        .devicesEmpty: "尚无独立授权的设备。",
+        .devicesLegacy: "旧版共享令牌",
+        .devicesLegacyHint: "撤销后，所有使用旧版令牌的客户端都需要重新配对。",
+        .devicesRevoke: "撤销授权",
+        .devicesRevokeAll: "撤销全部授权",
+        .devicesRevoked: "已撤销",
+        .devicesError: "无法更新设备授权，请重试。",
+        .devicesConfirm: "确认撤销授权？所选设备需要重新配对才能恢复访问。",
+        .devicesCancel: "取消",
         .setExpiry: "过期时间 {time}",
         .setScanHint: "用 iPhone 上的 BrewPing 扫码",
         .setWaitingNet: "等待网络就绪…",
@@ -945,6 +967,17 @@ public enum DesktopStrings {
         .setService: "Service status",
         .setLanHint: "iPhone / Apple Watch reach the address above on the same LAN; scan the QR code below in the phone app to pair.",
         .setPairing: "Pairing",
+        .devicesTitle: "Authorized devices",
+        .devicesHint: "These devices can run commands on this computer. Revoking one leaves the others connected.",
+        .devicesEmpty: "No individually authorized devices yet.",
+        .devicesLegacy: "Legacy shared token",
+        .devicesLegacyHint: "Revoking this requires every client using the old shared token to pair again.",
+        .devicesRevoke: "Revoke access",
+        .devicesRevokeAll: "Revoke all access",
+        .devicesRevoked: "Revoked",
+        .devicesError: "Could not update device access. Please try again.",
+        .devicesConfirm: "Revoke access? The selected devices must pair again to reconnect.",
+        .devicesCancel: "Cancel",
         .setExpiry: "Expires at {time}",
         .setScanHint: "Scan with BrewPing on iPhone",
         .setWaitingNet: "Waiting for network…",

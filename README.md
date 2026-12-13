@@ -403,7 +403,7 @@ in **[Project status](docs/PROJECT_STATUS.md)** and nowhere else. Everything els
 | Folder browsing | [docs/design/BrewPing-获取文件夹-Windows落地方案.md](docs/design/BrewPing-获取文件夹-Windows落地方案.md) |
 | Wear OS preparation checklist | [docs/design/BrewPing-WearOS端开发准备清单.md](docs/design/BrewPing-WearOS端开发准备清单.md) |
 | Secure transport plan (proposal) | [docs/design/BrewPing-安全传输方案.md](docs/design/BrewPing-安全传输方案.md) |
-| Per-device authorization plan (proposal) | [docs/design/BrewPing-设备授权与撤销方案.md](docs/design/BrewPing-设备授权与撤销方案.md) |
+| Per-device authorization design | [docs/design/BrewPing-设备授权与撤销方案.md](docs/design/BrewPing-设备授权与撤销方案.md) |
 | Security audit (batch 2) | [docs/audits/BrewPing-安全审计-第二批.md](docs/audits/BrewPing-安全审计-第二批.md) |
 | Code review (Phase 1) | [docs/audits/BrewPing-代码审查-Phase1-审计.md](docs/audits/BrewPing-代码审查-Phase1-审计.md) |
 | Android ↔ iOS feature parity audit | [docs/audits/BrewPing-Android-iOS-功能对齐审查.md](docs/audits/BrewPing-Android-iOS-功能对齐审查.md) |
@@ -468,11 +468,14 @@ agent / model / approval settings; Bonjour discovery; bilingual UI; the CLI; and
 - **Smoother multi-device workflows.** Pairing several computers works today; per-device context and
   faster switching are the next step.
 
+**Device access (source builds)**
+- Each new pairing receives its own credential. In **Settings → Pairing → Authorized devices**, revoke one device without disconnecting the others, or explicitly revoke all access.
+- Existing installations migrate their shared token as **Legacy shared token**. It remains usable until you revoke it; revoking it requires all clients using that old token to pair again. Removing a computer from a phone still only removes that phone's local entry.
+- [Migration, compatibility, and verification](docs/device-credentials.md). This does not add TLS; the LAN leg remains plaintext as described above.
+
 **Planned (proposals, not shipped)**
 - [Secure transport](docs/design/BrewPing-安全传输方案.md) — TLS for the LAN leg, with pairing-bound
   certificate pinning.
-- [Per-device credentials & revocation](docs/design/BrewPing-设备授权与撤销方案.md) — one revocable
-  credential per paired device, with a managed-device list.
 
 **Not planned:** a hosted service or an official public relay. Cross-network access stays a user-side
 network setup.

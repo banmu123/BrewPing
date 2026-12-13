@@ -12,16 +12,19 @@
 //!  3. **防重放**：写操作额外要求 `X-BrewPing-Timestamp` + `X-BrewPing-Nonce`，
 //!     时间窗 120 秒，nonce 不可重复使用。
 //!
-//! token 是 32 字节系统随机数（64 位 hex），落在 `~/.brewping/pairing.json`（权限 0600）。
-//! 没有引入任何自研加密算法。
+//! 新配对获得 bp1.<credentialId>.<secret>；32 字节 OS 随机 secret 仅返回一次，文件只存 SHA-256。
+//! 旧共享令牌保留为可单独撤销的 legacy 授权；设备管理只允许桌面进程内调用。
+//! Unix 文件权限为 0600；Windows 沿用用户目录 ACL。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use super::device_credentials::{
+    CredentialError, DeviceCredentialStore, DevicesSnapshot, IssuedCredential,
+};
 use axum::http::HeaderMap;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 /// 鉴权结论。放在这里而不是抛错，是为了让 HTTP 调用点保持扁平。
@@ -35,6 +38,12 @@ impl AuthDecision {
     pub fn is_allowed(&self) -> bool {
         matches!(self, AuthDecision::Allowed)
     }
+}
+
+#[derive(Debug)]
+pub enum ExchangeFailure {
+    InvalidCode,
+    Credential(CredentialError),
 }
 
 /// 配对码有效期（秒）。
@@ -52,7 +61,7 @@ struct Inner {
 
 /// 配对与鉴权状态。进程内单例（`Arc<PairingStore>`）。
 pub struct PairingStore {
-    token: String,
+    credentials: Mutex<Result<DeviceCredentialStore, CredentialError>>,
     inner: Mutex<Inner>,
 }
 
@@ -65,7 +74,7 @@ impl PairingStore {
     /// 指定持久化路径构造。
     pub fn with_path(path: PathBuf) -> Self {
         Self {
-            token: load_or_create_token(&path),
+            credentials: Mutex::new(DeviceCredentialStore::load(path)),
             inner: Mutex::new(Inner {
                 pairing_code: None,
                 pairing_code_issued_at: None,
@@ -80,7 +89,7 @@ impl PairingStore {
     /// 而真实路径下 token 是随机生成的，测试无法预先得知。
     pub fn with_fixed_token(token: impl Into<String>) -> Self {
         Self {
-            token: token.into(),
+            credentials: Mutex::new(Ok(DeviceCredentialStore::memory(&token.into()))),
             inner: Mutex::new(Inner {
                 pairing_code: None,
                 pairing_code_issued_at: None,
@@ -89,11 +98,44 @@ impl PairingStore {
         }
     }
 
-    /// 当前长期 token。
-    ///
-    /// 配对流程内部使用（`exchange` 返回它），测试也用它拼鉴权头。
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn paired_devices(&self) -> Result<DevicesSnapshot, CredentialError> {
+        self.credentials
+            .lock()
+            .expect("credentials poisoned")
+            .as_mut()
+            .map_err(|e| *e)?
+            .snapshot()
+    }
+
+    pub fn revoke_device(&self, id: &str) -> Result<bool, CredentialError> {
+        self.credentials
+            .lock()
+            .expect("credentials poisoned")
+            .as_mut()
+            .map_err(|e| *e)?
+            .revoke(id)
+    }
+
+    pub fn rename_device(&self, id: &str, name: &str) -> Result<bool, CredentialError> {
+        self.credentials
+            .lock()
+            .expect("credentials poisoned")
+            .as_mut()
+            .map_err(|e| *e)?
+            .rename(id, name)
+    }
+
+    pub fn revoke_all_devices(&self) -> Result<(), CredentialError> {
+        let mut inner = self.inner.lock().expect("pairing store poisoned");
+        self.credentials
+            .lock()
+            .expect("credentials poisoned")
+            .as_mut()
+            .map_err(|e| *e)?
+            .revoke_all()?;
+        inner.pairing_code = None;
+        inner.pairing_code_issued_at = None;
+        Ok(())
     }
 
     // ─── Pairing code ────────────────────────────────────────────────────────
@@ -147,21 +189,44 @@ impl PairingStore {
             .map(|issued| issued + Duration::seconds(CODE_VALIDITY_SECS))
     }
 
-    /// 用配对码换 token。配对码一次性：换过立刻作废，避免被重复使用。
+    /// Compatibility helper for internal callers that only need the bearer string.
     pub fn exchange(&self, input: &str) -> Option<String> {
+        self.exchange_device(input, "Unknown device", "unknown", None)
+            .ok()
+            .map(|c| c.token)
+    }
+
+    pub fn exchange_device(
+        &self,
+        input: &str,
+        name: &str,
+        platform: &str,
+        address: Option<&str>,
+    ) -> Result<IssuedCredential, ExchangeFailure> {
         let mut inner = self.inner.lock().expect("pairing store poisoned");
-        let trimmed = input.trim();
-        let code = inner.pairing_code.clone()?;
-        let issued = inner.pairing_code_issued_at?;
-        if (Utc::now() - issued).num_seconds() >= CODE_VALIDITY_SECS {
-            return None;
+        let code = inner
+            .pairing_code
+            .as_ref()
+            .ok_or(ExchangeFailure::InvalidCode)?;
+        let issued = inner
+            .pairing_code_issued_at
+            .ok_or(ExchangeFailure::InvalidCode)?;
+        if (Utc::now() - issued).num_seconds() >= CODE_VALIDITY_SECS
+            || !constant_time_equals(input.trim(), code)
+        {
+            return Err(ExchangeFailure::InvalidCode);
         }
-        if !constant_time_equals(trimmed, &code) {
-            return None;
-        }
+        let credential = self
+            .credentials
+            .lock()
+            .expect("credentials poisoned")
+            .as_mut()
+            .map_err(|e| ExchangeFailure::Credential(*e))?
+            .issue(name, platform, address)
+            .map_err(ExchangeFailure::Credential)?;
         inner.pairing_code = None;
         inner.pairing_code_issued_at = None;
-        Some(self.token.clone())
+        Ok(credential)
     }
 
     // ─── Authorization ───────────────────────────────────────────────────────
@@ -181,12 +246,26 @@ impl PairingStore {
             };
         }
         let presented = raw_header.get("Bearer ".len()..).unwrap_or("").trim();
-        if !constant_time_equals(presented, &self.token) {
-            return AuthDecision::Denied {
-                status: 401,
-                error: "invalid token".to_string(),
-            };
-        }
+        let identity = {
+            let mut credentials = self.credentials.lock().expect("credentials poisoned");
+            match credentials
+                .as_mut()
+                .map_err(|e| *e)
+                .and_then(|s| s.authorize(presented, None))
+            {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return AuthDecision::Denied {
+                        status: if error == CredentialError::StorageUnavailable {
+                            503
+                        } else {
+                            401
+                        },
+                        error: error.message(),
+                    }
+                }
+            }
+        };
 
         // 只读请求不校验时间戳/nonce：GET 不产生副作用，重放无害，
         // 而移动端手表链路会频繁轮询状态，加 nonce 只会徒增开销。
@@ -222,7 +301,7 @@ impl PairingStore {
         }
 
         let now = Utc::now().timestamp() as f64;
-        if (now - timestamp).abs() > REPLAY_WINDOW_SECS as f64 {
+        if !timestamp.is_finite() || (now - timestamp).abs() > REPLAY_WINDOW_SECS as f64 {
             return AuthDecision::Denied {
                 status: 401,
                 error: "stale request".to_string(),
@@ -231,9 +310,10 @@ impl PairingStore {
 
         let mut inner = self.inner.lock().expect("pairing store poisoned");
         prune_nonces(&mut inner);
-        let replayed = inner.seen_nonces.contains_key(nonce);
+        let nonce_key = format!("{identity}:{nonce}");
+        let replayed = inner.seen_nonces.contains_key(&nonce_key);
         if !replayed {
-            inner.seen_nonces.insert(nonce.to_string(), Utc::now());
+            inner.seen_nonces.insert(nonce_key, Utc::now());
         }
         drop(inner);
 
@@ -282,19 +362,6 @@ fn random_code() -> String {
     format!("{:06}", value % 1_000_000)
 }
 
-/// 32 字节系统随机数（64 位 hex）。
-///
-/// `Uuid::new_v4()` 的随机位来自操作系统 CSPRNG（getrandom），
-/// 两个 UUID 拼起来正好 64 位 hex，与 macOS 端 `UInt8.random` 的强度同量级。
-fn random_token() -> String {
-    let mut token = String::with_capacity(64);
-    while token.len() < 64 {
-        token.push_str(&Uuid::new_v4().simple().to_string());
-    }
-    token.truncate(64);
-    token
-}
-
 /// 定长比较，避免按字节提前返回泄露 token 前缀。
 fn constant_time_equals(lhs: &str, rhs: &str) -> bool {
     let a = lhs.as_bytes();
@@ -309,57 +376,12 @@ fn constant_time_equals(lhs: &str, rhs: &str) -> bool {
     diff == 0
 }
 
-// ─── Token persistence ───────────────────────────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Stored {
-    token: String,
-    #[serde(rename = "createdAt")]
-    created_at: String,
-}
-
-/// 默认落盘位置：`~/.brewping/pairing.json`（与 device.json / approval.json 同目录）。
 fn default_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".brewping")
         .join("pairing.json")
 }
-
-fn load_or_create_token(path: &PathBuf) -> String {
-    if let Ok(data) = std::fs::read_to_string(path) {
-        if let Ok(stored) = serde_json::from_str::<Stored>(&data) {
-            if stored.token.len() >= 32 {
-                return stored.token;
-            }
-        }
-    }
-    let token = random_token();
-    let stored = Stored {
-        token: token.clone(),
-        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-    };
-    if let Ok(data) = serde_json::to_string_pretty(&stored) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(path, data).is_ok() {
-            restrict_permissions(path);
-        }
-    }
-    token
-}
-
-/// 只有当前用户可读：token 等价于这台电脑的命令执行权限。
-#[cfg(unix)]
-fn restrict_permissions(path: &PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-/// Windows 上没有 POSIX 权限位，文件默认落在用户 profile 下（仅当前用户可访问）。
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &PathBuf) {}
 
 /// 为查询串做百分号编码（配对 URL 里的设备名可能含空格 / 中文）。
 pub fn percent_encode(value: &str) -> String {
@@ -382,13 +404,20 @@ mod tests {
 
     fn temp_path(tag: &str) -> PathBuf {
         let mut path = std::env::temp_dir();
-        path.push(format!("brewping-pairing-test-{}-{}.json", tag, Uuid::new_v4().simple()));
+        path.push(format!(
+            "brewping-pairing-test-{}-{}.json",
+            tag,
+            Uuid::new_v4().simple()
+        ));
         path
     }
 
     fn headers(token: &str, method: &str) -> HeaderMap {
         let mut map = HeaderMap::new();
-        map.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        map.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
         if method != "GET" {
             map.insert(
                 "x-brewping-timestamp",
@@ -402,17 +431,16 @@ mod tests {
         map
     }
 
-    // TC-PS-01  token 生成：64 位小写 hex，且落盘后可复用
+    // TC-PS-01  新凭据只保存哈希，重启后仍可鉴权
     #[test]
     fn token_is_persisted_and_stable() {
         let path = temp_path("token");
         let store = PairingStore::with_path(path.clone());
-        let token = store.token().to_string();
-        assert_eq!(token.len(), 64, "token 必须是 64 位 hex");
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-
+        let token = store.exchange(&store.issue_pairing_code()).unwrap();
+        assert!(token.starts_with("bp1.dev_"));
         let again = PairingStore::with_path(path.clone());
-        assert_eq!(again.token(), token, "重复加载必须复用同一个 token");
+        assert!(again.authorize("GET", &headers(&token, "GET")).is_allowed());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&token));
         let _ = std::fs::remove_file(path);
     }
 
@@ -423,7 +451,10 @@ mod tests {
         let store = PairingStore::with_path(path.clone());
         let code = store.issue_pairing_code();
         assert_eq!(code.len(), 6);
-        assert!(code.chars().all(|c| c.is_ascii_digit()), "配对码必须是数字: {code}");
+        assert!(
+            code.chars().all(|c| c.is_ascii_digit()),
+            "配对码必须是数字: {code}"
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -448,8 +479,11 @@ mod tests {
         let store = PairingStore::with_path(path.clone());
         let code = store.issue_pairing_code();
         let token = store.exchange(&code).expect("首次兑换应成功");
-        assert_eq!(token, store.token());
-        assert!(store.exchange(&code).is_none(), "配对码一次性，不能重复兑换");
+        assert!(token.starts_with("bp1.dev_"));
+        assert!(
+            store.exchange(&code).is_none(),
+            "配对码一次性，不能重复兑换"
+        );
         assert!(store.current_code().is_none(), "兑换后不应再有过期码");
         let _ = std::fs::remove_file(path);
     }
@@ -487,7 +521,10 @@ mod tests {
         let empty = HeaderMap::new();
         assert_eq!(
             store.authorize("GET", &empty),
-            AuthDecision::Denied { status: 401, error: "missing bearer token".into() }
+            AuthDecision::Denied {
+                status: 401,
+                error: "missing bearer token".into()
+            }
         );
 
         let mut wrong_scheme = HeaderMap::new();
@@ -501,7 +538,10 @@ mod tests {
         );
         assert_eq!(
             store.authorize("GET", &wrong_token),
-            AuthDecision::Denied { status: 401, error: "invalid token".into() }
+            AuthDecision::Denied {
+                status: 401,
+                error: "invalid token".into()
+            }
         );
     }
 
@@ -511,7 +551,10 @@ mod tests {
         let token = "c".repeat(64);
         let store = PairingStore::with_fixed_token(token.clone());
         let mut map = HeaderMap::new();
-        map.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        map.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
         assert!(store.authorize("GET", &map).is_allowed());
     }
 
@@ -521,10 +564,16 @@ mod tests {
         let token = "d".repeat(64);
         let store = PairingStore::with_fixed_token(token.clone());
         let mut bare = HeaderMap::new();
-        bare.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        bare.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
         assert_eq!(
             store.authorize("POST", &bare),
-            AuthDecision::Denied { status: 401, error: "missing timestamp/nonce".into() }
+            AuthDecision::Denied {
+                status: 401,
+                error: "missing timestamp/nonce".into()
+            }
         );
     }
 
@@ -534,7 +583,10 @@ mod tests {
         let token = "e".repeat(64);
         let store = PairingStore::with_fixed_token(token.clone());
         let mut map = HeaderMap::new();
-        map.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        map.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
         map.insert(
             "x-brewping-timestamp",
             HeaderValue::from_str(&(Utc::now().timestamp() - 600).to_string()).unwrap(),
@@ -545,7 +597,10 @@ mod tests {
         );
         assert_eq!(
             store.authorize("POST", &map),
-            AuthDecision::Denied { status: 401, error: "stale request".into() }
+            AuthDecision::Denied {
+                status: 401,
+                error: "stale request".into()
+            }
         );
     }
 
@@ -557,7 +612,10 @@ mod tests {
         let nonce = Uuid::new_v4().to_string();
         let build = || {
             let mut map = HeaderMap::new();
-            map.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+            map.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+            );
             map.insert(
                 "x-brewping-timestamp",
                 HeaderValue::from_str(&Utc::now().timestamp().to_string()).unwrap(),
@@ -565,11 +623,55 @@ mod tests {
             map.insert("x-brewping-nonce", HeaderValue::from_str(&nonce).unwrap());
             map
         };
-        assert!(store.authorize("POST", &build()).is_allowed(), "首次使用应放行");
+        assert!(
+            store.authorize("POST", &build()).is_allowed(),
+            "首次使用应放行"
+        );
         assert_eq!(
             store.authorize("POST", &build()),
-            AuthDecision::Denied { status: 401, error: "replayed nonce".into() }
+            AuthDecision::Denied {
+                status: 401,
+                error: "replayed nonce".into()
+            }
         );
+    }
+
+    #[test]
+    fn nonce_scope_is_per_credential_and_revoke_all_invalidates_pairing_code() {
+        let store = PairingStore::with_fixed_token("fake-legacy");
+        let a = store.exchange(&store.issue_pairing_code()).unwrap();
+        let b = store.exchange(&store.issue_pairing_code()).unwrap();
+        let mut first = headers(&a, "POST");
+        first.insert(
+            "x-brewping-nonce",
+            HeaderValue::from_static("same-client-generated-nonce"),
+        );
+        let mut second = headers(&b, "POST");
+        second.insert(
+            "x-brewping-nonce",
+            HeaderValue::from_static("same-client-generated-nonce"),
+        );
+        assert!(store.authorize("POST", &first).is_allowed());
+        assert!(!store.authorize("POST", &first).is_allowed());
+        assert!(store.authorize("POST", &second).is_allowed());
+        let code = store.issue_pairing_code();
+        store.revoke_all_devices().unwrap();
+        assert!(store.exchange(&code).is_none());
+        assert!(!store.authorize("GET", &headers(&a, "GET")).is_allowed());
+        assert!(!store.authorize("GET", &headers(&b, "GET")).is_allowed());
+    }
+
+    #[test]
+    fn nonfinite_timestamps_do_not_bypass_replay_window() {
+        let store = PairingStore::with_fixed_token("fake-legacy");
+        for timestamp in ["NaN", "inf", "-inf"] {
+            let mut map = headers("fake-legacy", "POST");
+            map.insert(
+                "x-brewping-timestamp",
+                HeaderValue::from_str(timestamp).unwrap(),
+            );
+            assert!(!store.authorize("POST", &map).is_allowed());
+        }
     }
 
     // TC-PS-12  鉴权：合法写请求放行；GET 也用同一 token 正常放行
@@ -577,7 +679,9 @@ mod tests {
     fn authorize_allows_valid_writes() {
         let token = "0123456789abcdef".repeat(4);
         let store = PairingStore::with_fixed_token(token.clone());
-        assert!(store.authorize("POST", &headers(&token, "POST")).is_allowed());
+        assert!(store
+            .authorize("POST", &headers(&token, "POST"))
+            .is_allowed());
         assert!(store.authorize("GET", &headers(&token, "GET")).is_allowed());
     }
 

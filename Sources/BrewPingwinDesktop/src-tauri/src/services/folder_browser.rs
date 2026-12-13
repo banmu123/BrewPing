@@ -446,6 +446,7 @@ mod tests {
     }
 
     // TC-FB-08  属性位隐藏：show_hidden=false 不出现 / true 出现
+    #[cfg(windows)]
     #[test]
     fn attribute_hidden_respected() {
         let root = temp_root("hidden");

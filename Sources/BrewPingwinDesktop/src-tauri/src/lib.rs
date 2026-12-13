@@ -296,6 +296,22 @@ async fn regenerate_pairing_code(
     Ok(build_pairing_info(&core).await)
 }
 
+// Credential management is available through local Tauri IPC only.
+#[tauri::command]
+fn get_paired_devices(core: tauri::State<'_, DesktopCore>) -> Result<services::device_credentials::DevicesSnapshot, String> {
+    core.state.pairing.paired_devices().map_err(|e| e.message())
+}
+#[tauri::command]
+fn revoke_paired_device(core: tauri::State<'_, DesktopCore>, id: String) -> Result<bool, String> {
+    core.state.pairing.revoke_device(&id).map_err(|e| e.message())
+}
+#[tauri::command]
+fn revoke_all_paired_devices(app: tauri::AppHandle, core: tauri::State<'_, DesktopCore>) -> Result<(), String> {
+    core.state.pairing.revoke_all_devices().map_err(|e| e.message())?;
+    services::tray::update_tray_pairing(&app, None);
+    Ok(())
+}
+
 // ─── Approval commands (对齐 macOS ApprovalGate) ─────────────────────────────
 
 #[tauri::command]
@@ -1549,6 +1565,9 @@ pub fn run() {
             get_lan_ip,
             get_port,
             get_pairing_info,
+            get_paired_devices,
+            revoke_paired_device,
+            revoke_all_paired_devices,
             reveal_pairing_code,
             regenerate_pairing_code,
             get_approval_mode,

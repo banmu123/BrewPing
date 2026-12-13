@@ -75,8 +75,8 @@ Unit tests live next to the code they cover and run **without a device or emulat
 
 | Suite | Where | Count (methods) | How to run |
 |---|---|---|---|
-| Swift core | `Tests/BrewPingCoreTests/` | **184** | `swift test` (macOS) |
-| Windows desktop (Rust) | `Sources/BrewPingwinDesktop/src-tauri` | **332** | `cargo test --locked` |
+| Swift core | `Tests/BrewPingCoreTests/` | **196** | `swift test` (macOS) |
+| Windows desktop (Rust) | `Sources/BrewPingwinDesktop/src-tauri` | **345** | `cargo test --locked` |
 | Android (`:core` + `:app`) | `Android/core/src/test`, `Android/app/src/test` | **109** | `cd Android && ./gradlew test` |
 
 CI — [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — runs on every push and PR, plus a
@@ -96,10 +96,16 @@ before it breaks someone's pull request.
 `ci.yml` is the authoritative record — the jobs listed above are exactly what it executes.
 
 > Honesty note: the Swift and Android counts above are method counts of the committed test files.
-> The Rust count is the Windows figure — eight cases compile only on Windows (`#[cfg(windows)]`),
-> so a macOS run reports eight fewer. The Swift suite was last executed by the maintainer on macOS;
+> The Rust count is the Windows figure — nine cases compile only on Windows (`#[cfg(windows)]`),
+> so a macOS run reports nine fewer. The Swift suite was last executed by the maintainer on macOS;
 > the Android suite and the full Rust suite were executed on Windows. CI re-runs all three on public runners — check the badge on the README
 > for the authoritative result.
+
+### Device credential verification (2026-12-13)
+
+The device-access change adds twelve Swift methods and thirteen Rust methods. Local macOS verification runs the **196-method Swift suite**, plus the Rust pairing (16), credential store (9), and two TCP management/revocation cases. Swift builds the native macOS desktop; the Windows React UI is typechecked/built and exercised in Chromium with synthetic Tauri IPC (five scenario groups). Shared v2 fixtures are read and written by both stores.
+
+The Windows method count above includes platform-gated methods; it is not a claim that the Windows binary was run on macOS. Full Windows validation belongs to the Windows CI job. On macOS, the broader Rust HTTP suite still has nine platform-specific baseline failures (Windows paths/attributes and command shell execution); the same nine fail before this change. The Windows-only hidden-attribute test is now correctly gated. See [the implementation guide](device-credentials.md) for reproducing the focused checks.
 
 ## 4. Maintenance
 
