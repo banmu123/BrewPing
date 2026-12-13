@@ -1,21 +1,28 @@
 import Foundation
 
 enum HTTPAPI {
-    static func handle(_ request: HTTPRequest, router: CommandRouter) -> HTTPResponse {
+    static func handle(_ request: HTTPRequest, router: CommandRouter, store: PairingStore = .shared) -> HTTPResponse {
+        if request.path == "/api/devices" || request.path.hasPrefix("/api/devices/") {
+            return devicesResponse(request, store: store)
+        }
         // ---- 公开端点（不需要 token）----
         // 1) 配对入口：本身就是为了换取 token，不能要求 token；
         // 2) /api/status 只读健康检查，Mac 端自己的 DesktopCore 也要用它判活，
         //    不泄露命令内容，因此保持公开。
         if request.method == "POST", request.path == "/api/pair" {
-            return pairResponse(request)
+            return pairResponse(request, store: store)
         }
         if request.method == "GET", request.path == "/api/status" {
             return statusResponse(router.route(.status))
         }
 
         // ---- 其余全部要求 Bearer token（写操作还要 timestamp + nonce）----
-        if case .denied(let status, let error) = PairingStore.shared.authorize(request) {
-            return .json(status, "Unauthorized", ["success": false, "error": error])
+        if case .denied(let status, let error) = store.authorize(request) {
+            var body: [String: Any] = ["success": false, "error": error]
+            if let failure = DeviceCredentialStore.Failure(rawValue: error.replacingOccurrences(of: " ", with: "_")) {
+                body["reason"] = failure.rawValue
+            }
+            return .json(status, status == 503 ? "Service Unavailable" : "Unauthorized", body)
         }
 
         switch (request.method, request.path) {
@@ -84,10 +91,51 @@ enum HTTPAPI {
         }
     }
 
+    /// The same metadata/mutations used by the local desktop. A missing peer address
+    /// (including relay requests) is never evidence of a trusted caller.
+    static func devicesResponse(_ request: HTTPRequest, store: PairingStore) -> HTTPResponse {
+        guard request.isLocalProcess else {
+            return .json(403, "Forbidden", ["success": false, "error": "device management is local-process only"])
+        }
+        do {
+            if request.method == "GET", request.path == "/api/devices" {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                guard let object = try JSONSerialization.jsonObject(with: encoder.encode(store.pairedDevices())) as? [String: Any] else {
+                    throw DeviceCredentialStore.Failure.storageUnavailable
+                }
+                return .json(200, "OK", object)
+            }
+            if request.method == "POST", request.path == "/api/devices/revoke-all" {
+                try store.revokeAllDevices()
+                return .json(200, "OK", ["success": true])
+            }
+            let prefix = "/api/devices/"
+            if request.path.hasPrefix(prefix) {
+                let id = String(request.path.dropFirst(prefix.count))
+                let found: Bool
+                if request.method == "DELETE" { found = try store.revokeDevice(id) }
+                else if request.method == "PATCH" {
+                    guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                          let name = body["name"] as? String else {
+                        return .json(400, "Bad Request", ["success": false, "error": "expected device name"])
+                    }
+                    found = try store.renameDevice(id, name: name)
+                } else { return .json(405, "Method Not Allowed", ["success": false]) }
+                return .json(found ? 200 : 404, found ? "OK" : "Not Found", ["success": found])
+            }
+            return .json(405, "Method Not Allowed", ["success": false])
+        } catch DeviceCredentialStore.Failure.invalidMetadata {
+            return .json(400, "Bad Request", ["success": false, "error": "invalid device metadata"])
+        } catch {
+            return .json(503, "Service Unavailable", ["success": false, "error": "credential storage unavailable"])
+        }
+    }
+
     /// `POST /api/pair` —— 用 6 位配对码换取长期 token。
     ///
     /// 请求：`{"code": "123456", "deviceName": "iPhone"}`
-    /// 响应：`{"success": true, "token": "<64 位 hex>", "deviceId": "...", "deviceName": "..."}`
+    /// 响应：`{"success": true, "token": "<bp1.credentialId.secret>", "deviceId": "...", "deviceName": "..."}`
     ///
     /// `store` / `deviceInfo` 有默认值，生产路径不变；测试注入独立实例，
     /// 避免读写开发机上真实的 `~/.brewping/pairing.json`。
@@ -113,7 +161,9 @@ enum HTTPAPI {
         // 配对码一次性且 10 分钟过期：换不到就说明码错了或已失效，
         // 不区分这两种情况，避免给暴力枚举提供反馈。
         // 失败到阈值后按来源冷却，并有一层全局冷却兜底（防换源绕过）。
-        switch store.exchange(code: code, source: request.remoteAddress) {
+        switch store.exchange(code: code, source: request.remoteAddress,
+                              deviceName: body["deviceName"] as? String ?? "Unknown device",
+                              platform: body["platform"] as? String ?? "unknown") {
         case .token(let token):
             // 配对码此刻已被消费（一次性）。UI 层靠这条通知得知「有设备配对成功」，
             // 否则向导终步只会看到 QR 消失（url=nil）而没有任何成功反馈。
@@ -122,9 +172,17 @@ enum HTTPAPI {
             return .json(200, "OK", [
                 "success": true,
                 "token": token,
+                "credentialId": String(token.split(separator: ".")[1]),
                 "deviceId": identity.id,
                 "deviceName": identity.name
             ] as [String: Any])
+
+        case .deviceLimit:
+            return .json(409, "Conflict", ["success": false, "error": "paired device limit reached"])
+        case .invalidMetadata:
+            return .json(400, "Bad Request", ["success": false, "error": "invalid device metadata"])
+        case .storageUnavailable:
+            return .json(503, "Service Unavailable", ["success": false, "error": "credential storage unavailable"])
 
         case .invalidCode:
             return .json(401, "Unauthorized", [

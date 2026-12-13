@@ -1,11 +1,12 @@
 # BrewPing 设备授权与撤销方案
 
 > 配套：《BrewPing-安全审计-第二批.md》（P1-01 / P2-05）、《BrewPing-安全传输方案.md》。
-> 本文是设计，不含实现；按 §10 的顺序分批落地。
+> 桌面端的独立凭据、旧文件迁移、本机设备管理与撤销已落地；行为与验证见[实现说明](../device-credentials.md)。
+> 移动端仍兼容现有不透明 token 与 401 重新配对流程；§7 的 credentialId 存储与细分提示尚未落地。
 
 ---
 
-## 1. 现状
+## 1. 旧版状态（迁移起点）
 
 | 事实 | 证据 |
 |---|---|
@@ -89,7 +90,7 @@ Authorization: Bearer bp1.<deviceId>.<secret>
 
 1. 取 `Bearer` 后的字符串。
 2. 以 `bp1.` 开头 → 拆三段 → 查 `devices[id]`：
-   - 不存在 → 401 `unknown_device`
+   - 不存在 → 401 `invalid_token`（与错误 secret 相同，避免枚举设备 ID）
    - `revokedAt != null` → 401 `device_revoked`
    - `SHA-256(secret)` 与 `secretHash` **定长比较** → 不等则 401 `invalid_token`
    - 通过 → 更新 `lastSeenAt` / `lastAddress`（节流落盘）
@@ -254,7 +255,7 @@ Authorization: Bearer bp1.<deviceId>.<secret>
 | 撤销单台 | 被撤销设备 401 `device_revoked`；另一台 200 |
 | 撤销后重启 | 仍是 401（状态持久化） |
 | 重复撤销 | 幂等，不报错 |
-| 未知 `deviceId` | 401 `unknown_device`，且不泄露是否存在 |
+| 未知 `deviceId` | 401 `invalid_token`，与已知 ID 的错误 secret 响应相同 |
 | 哈希比较 | 定长比较；错误 secret 不泄露前缀（用长度相同的错误值测） |
 | legacy 分支 | 旧令牌仍可用；撤销 legacy 后 401 |
 | 设备上限 | 第 33 台返回 409 |
@@ -266,7 +267,7 @@ Authorization: Bearer bp1.<deviceId>.<secret>
 | 用例 | 断言 |
 |---|---|
 | 401 `device_revoked` | 清 token、显示"已被移除"、不进入自动重试循环 |
-| 401 `unknown_device` | 同上（服务端数据被清空） |
+| 401 `invalid_token` | 同上（服务端数据被清空） |
 | 删除设备 | 只删本地；UI 明确提示未撤销 |
 | 重装恢复 | Keychain 有凭据、列表为空 → 自动恢复条目 |
 | 多设备 | 同一手机连两台 Mac，凭据互不干扰 |

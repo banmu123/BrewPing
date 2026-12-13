@@ -12,7 +12,7 @@ let package = Package(
         .target(
             name: "BrewPingCore",
             path: "Sources",
-            exclude: ["BrewPing", "BrewPingDesktop"]
+            exclude: ["BrewPing", "BrewPingDesktop", "BrewPingwinDesktop"]
         ),
         // 现有 CLI（brewping start/status/send/stop/attach）
         .executableTarget(

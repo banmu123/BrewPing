@@ -342,7 +342,7 @@ docs/                     # 权威状态、设计文档、审计记录、隐私�
 | 获取文件夹落地方案 | [docs/design/BrewPing-获取文件夹-Windows落地方案.md](docs/design/BrewPing-获取文件夹-Windows落地方案.md) |
 | WearOS 端开发准备清单 | [docs/design/BrewPing-WearOS端开发准备清单.md](docs/design/BrewPing-WearOS端开发准备清单.md) |
 | 安全传输方案（提案） | [docs/design/BrewPing-安全传输方案.md](docs/design/BrewPing-安全传输方案.md) |
-| 设备授权与撤销方案（提案） | [docs/design/BrewPing-设备授权与撤销方案.md](docs/design/BrewPing-设备授权与撤销方案.md) |
+| 设备授权与撤销设计 | [docs/design/BrewPing-设备授权与撤销方案.md](docs/design/BrewPing-设备授权与撤销方案.md) |
 | 安全审计（第二批） | [docs/audits/BrewPing-安全审计-第二批.md](docs/audits/BrewPing-安全审计-第二批.md) |
 | 代码审查（Phase 1） | [docs/audits/BrewPing-代码审查-Phase1-审计.md](docs/audits/BrewPing-代码审查-Phase1-审计.md) |
 | Android / iOS 功能对齐审查 | [docs/audits/BrewPing-Android-iOS-功能对齐审查.md](docs/audits/BrewPing-Android-iOS-功能对齐审查.md) |
@@ -400,9 +400,13 @@ python3 ios/Scripts/check_localization.py
 - **Wear OS 客户端。** 模块已在仓库内并进了 CI，但尚未发布，也未过真机测试与商店提交。
 - **更顺的多设备体验。** 多台电脑配对已经可用；下一步是每设备上下文与更快的切换。
 
+**设备授权管理（源码构建）**
+- 每次新配对会获得独立凭据。在 **设置 → 配对 → 已授权的设备** 中，可单独撤销一台设备而不影响其他设备，也可明确选择撤销全部授权。
+- 旧版共享令牌会迁移为「旧版共享令牌」，默认继续可用。撤销它后，所有使用这个旧令牌的客户端都需要重新配对。手机端「移除电脑」仍然只删除该手机上的本地条目。
+- [迁移、兼容与验证说明](docs/device-credentials.md)。这项功能不增加 TLS；局域网链路仍为前文说明的明文 HTTP。
+
 **计划中（提案，尚未落地）**
 - [安全传输方案](docs/design/BrewPing-安全传输方案.md) —— 为局域网这一段加 TLS，配对时绑定证书指纹。
-- [设备授权与撤销方案](docs/design/BrewPing-设备授权与撤销方案.md) —— 每台设备一份可单独吊销的凭据，并在桌面端展示已配对设备。
 
 **不做**：托管服务与官方公网中继。跨网络访问仍由用户自己那一侧的网络方案解决。
 

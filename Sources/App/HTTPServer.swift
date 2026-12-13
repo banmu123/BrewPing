@@ -14,6 +14,8 @@ struct HTTPRequest {
     /// **不是**客户端可伪造的请求头。仅用于配对失败限速的分桶。
     /// 中继隧道请求在进程内还原，没有真实对端地址，为 nil。
     let remoteAddress: String?
+    /// Set only by a trusted in-process caller, never from an HTTP header or body.
+    let isLocalProcess: Bool
 
     init(
         method: String,
@@ -21,7 +23,8 @@ struct HTTPRequest {
         query: String?,
         body: Data,
         headers: [String: String],
-        remoteAddress: String? = nil
+        remoteAddress: String? = nil,
+        isLocalProcess: Bool = false
     ) {
         self.method = method
         self.path = path
@@ -29,6 +32,7 @@ struct HTTPRequest {
         self.body = body
         self.headers = headers
         self.remoteAddress = remoteAddress
+        self.isLocalProcess = isLocalProcess
     }
 
     /// 解析 query 为字典（percent 解码；同名字段取最后一个）。

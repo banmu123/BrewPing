@@ -134,7 +134,9 @@ struct SettingsView: View {
                     case .machine: machineSection
                     case .models: ModelProvidersView()
                     case .environment: EnvironmentCardView()
-                    case .pairing: pairingSection
+                    case .pairing:
+                        pairingSection
+                        PairedDevicesView()
                     }
                 }
                 .frame(maxWidth: 448, alignment: .leading)

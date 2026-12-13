@@ -16,7 +16,7 @@ final class PairingRateLimitTests: XCTestCase {
     func testSuccessfulExchangeReturnsToken() {
         let (store, _) = makeStore()
         let code = store.issuePairingCode()
-        XCTAssertEqual(store.exchange(code: code, source: "10.0.0.5"), .token(fixedToken))
+        assertIssued(store.exchange(code: code, source: "10.0.0.5"))
     }
 
     func testWrongCodeRejected() {
@@ -35,7 +35,7 @@ final class PairingRateLimitTests: XCTestCase {
     func testCodeIsSingleUse() {
         let (store, _) = makeStore()
         let code = store.issuePairingCode()
-        XCTAssertEqual(store.exchange(code: code, source: "10.0.0.5"), .token(fixedToken))
+        assertIssued(store.exchange(code: code, source: "10.0.0.5"))
         // 配对成功后同一个码再用一次必须失败
         XCTAssertEqual(store.exchange(code: code, source: "10.0.0.5"), .invalidCode)
     }
@@ -46,7 +46,7 @@ final class PairingRateLimitTests: XCTestCase {
         let fresh = store.regeneratePairingCode()
         XCTAssertNotEqual(old, fresh)
         XCTAssertEqual(store.exchange(code: old, source: "10.0.0.5"), .invalidCode)
-        XCTAssertEqual(store.exchange(code: fresh, source: "10.0.0.5"), .token(fixedToken))
+        assertIssued(store.exchange(code: fresh, source: "10.0.0.5"))
     }
 
     // MARK: - 单来源限速
@@ -84,7 +84,7 @@ final class PairingRateLimitTests: XCTestCase {
         // 冷却结束后：先恢复成「码错」而不是继续 429
         XCTAssertEqual(store.exchange(code: bad, source: "192.0.2.10"), .invalidCode)
         // 且正确的码可以正常配对（码本身还没过期）
-        XCTAssertEqual(store.exchange(code: code, source: "192.0.2.10"), .token(fixedToken))
+        assertIssued(store.exchange(code: code, source: "192.0.2.10"))
     }
 
     func testCooldownIsPerSource() {
@@ -95,7 +95,7 @@ final class PairingRateLimitTests: XCTestCase {
         for _ in 1...3 { _ = store.exchange(code: bad, source: "192.0.2.10") }
         // 另一个来源不受牵连
         XCTAssertEqual(store.exchange(code: bad, source: "192.0.2.11"), .invalidCode)
-        XCTAssertEqual(store.exchange(code: code, source: "192.0.2.11"), .token(fixedToken))
+        assertIssued(store.exchange(code: code, source: "192.0.2.11"))
     }
 
     func testSuccessfulPairingClearsFailureHistory() {
@@ -104,7 +104,7 @@ final class PairingRateLimitTests: XCTestCase {
 
         _ = store.exchange(code: wrong(code), source: "192.0.2.10")
         _ = store.exchange(code: wrong(code), source: "192.0.2.10")
-        XCTAssertEqual(store.exchange(code: code, source: "192.0.2.10"), .token(fixedToken))
+        assertIssued(store.exchange(code: code, source: "192.0.2.10"))
         XCTAssertEqual(store.trackedSourceCount, 0, "配对成功应清掉该来源的失败记录")
     }
 
@@ -203,7 +203,8 @@ final class PairingRateLimitTests: XCTestCase {
         let body = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: response.body) as? [String: Any]
         )
-        XCTAssertEqual(body["token"] as? String, fixedToken)
+        XCTAssertTrue((body["token"] as? String)?.hasPrefix("bp1.") == true)
+        XCTAssertNotNil(body["credentialId"] as? String)
         XCTAssertEqual(body["deviceId"] as? String, "dev_test")
         XCTAssertEqual(body["deviceName"] as? String, "Mock Mac")
     }
@@ -268,6 +269,12 @@ final class PairingRateLimitTests: XCTestCase {
             body: Data("{\"deviceName\":\"iPhone\"}".utf8), headers: [:]
         )
         XCTAssertEqual(HTTPAPI.pairResponse(request, store: store).status, 400)
+    }
+
+    private func assertIssued(_ result: PairingStore.ExchangeResult, file: StaticString = #filePath, line: UInt = #line) {
+        guard case .token(let token) = result else { return XCTFail("expected a newly issued credential", file: file, line: line) }
+        XCTAssertTrue(token.hasPrefix("bp1."), file: file, line: line)
+        XCTAssertNotEqual(token, fixedToken, file: file, line: line)
     }
 
     // MARK: - Helpers

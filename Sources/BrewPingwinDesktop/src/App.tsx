@@ -1,3 +1,4 @@
+import { PairedDevicesCard } from "./components/PairedDevicesCard";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
@@ -1333,6 +1334,7 @@ export default function App() {
           onRegenerate={handleRegeneratePairing}
           onCopy={handleCopyCode}
           onClose={() => setSettingsOpen(false)}
+          onAccessChanged={() => { void refreshSecurity(); }}
           onRunSetup={() => {
             SetupState.reset();
             setSettingsOpen(false);
@@ -1358,6 +1360,7 @@ function SettingsView({
   onCopy,
   onClose,
   onRunSetup,
+  onAccessChanged,
 }: {
   status: DesktopStatus | null;
   pairing: PairingInfo | null;
@@ -1370,6 +1373,7 @@ function SettingsView({
   onCopy: () => void;
   onClose: () => void;
   onRunSetup: () => void;
+  onAccessChanged: () => void;
 }) {
   const { t, locale, langMode, setLangMode } = useI18n();
   const expiry = pairing?.expiresAt
@@ -1526,6 +1530,8 @@ function SettingsView({
 
             {/* ── 模型配置（多厂商配置管理 + 本地转发代理，内置 cc-switch 能力）── */}
             {section === "models" && <ModelConfigCard />}
+
+            {section === "pairing" && <PairedDevicesCard onAccessChanged={onAccessChanged} />}
 
             {/* ── 配对 ── */}
             {section === "pairing" && (
