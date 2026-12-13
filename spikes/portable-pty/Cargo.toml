@@ -1,0 +1,34 @@
+[package]
+name = "brewping-pty-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# 独立技术验证工程：不属于 Tauri 产品构建，依赖只在本包内声明。
+# 精确固定版本（=）避免浮动；MSRV 以本机 rustc 1.98.1 验证。
+
+[dependencies]
+portable-pty = "=0.9.0"
+vt100 = "=0.18.1"
+libc = "=0.2.191"
+anyhow = "=1.0.105"
+
+[dev-dependencies]
+# 仅测试用；同样精确固定。
+portable-pty = "=0.9.0"
+vt100 = "=0.18.1"
+libc = "=0.2.191"
+
+[lib]
+name = "pty_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pty-probe"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock-tui"
+path = "src/bin/mock_tui.rs"
+
+[workspace]
+# 独立 workspace，避免被上层 Tauri 工程吞并。
