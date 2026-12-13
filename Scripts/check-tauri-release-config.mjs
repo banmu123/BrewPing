@@ -83,7 +83,17 @@ check("正式包开启 hardened runtime（公证前提）",
   `实际 ${resolvedMac.bundle?.macOS?.hardenedRuntime}`);
 check("正式包签名身份不由 release overlay 写死",
   resolvedMac.bundle?.macOS?.signingIdentity === "-" || resolvedMac.bundle?.macOS?.signingIdentity === undefined);
-check("窗口仍是无边框自绘", resolvedMac.app?.windows?.[0]?.decorations === false);
+// 产品决策（2026-12-13）：改用 macOS 原生红黄绿 ——
+// `decorations: true` + `titleBarStyle: "Overlay"` + `hiddenTitle: true`。
+// 不再要求"无边框自绘"；若回退到 decorations:false，这里会失败提醒改回原生。
+{
+  const win = resolvedMac.app?.windows?.[0] ?? {};
+  check(
+    "窗口使用原生 Overlay 标题栏（红黄绿）",
+    win.decorations === true && win.titleBarStyle === "Overlay" && win.hiddenTitle === true,
+    `实际 decorations=${win.decorations} titleBarStyle=${win.titleBarStyle} hiddenTitle=${win.hiddenTitle}`,
+  );
+}
 
 // ─── Windows 正式包 ──────────────────────────────────────────────────────────
 console.log("Windows 正式配置（base + tauri.windows + tauri.release）：");
