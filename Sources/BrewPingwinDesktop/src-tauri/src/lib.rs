@@ -486,6 +486,18 @@ async fn get_interactive_session_status(
     core.interactive.status(&session_id).map_err(|e| registry_err(&e))
 }
 
+/// 查询可恢复的活动交互会话（Phase 5）。
+///
+/// 前端重新打开面板 / WebView reload 后先调用本命令：
+/// - `Some(snapshot)` → 恢复 sessionId 与屏幕快照，不重复启动会话；
+/// - `None` → 没有活动会话，可以安全启动新的。
+#[tauri::command]
+async fn get_active_interactive_session(
+    core: tauri::State<'_, DesktopCore>,
+) -> Result<Option<services::interactive_session::controller::SessionSnapshot>, String> {
+    Ok(core.interactive.active_snapshot())
+}
+
 /// Send a command to a conversation (matches macOS sendInput).
 ///
 /// 多对话路由（方案 §6.2）：`conversation_id` 缺省（前端草稿态）时创建新对话
@@ -1813,6 +1825,7 @@ pub fn run() {
             resize_opencode_terminal,
             cancel_opencode_interactive,
             get_interactive_session_status,
+            get_active_interactive_session,
             get_agent_models,
             set_default_model,
             get_agent_workdir,

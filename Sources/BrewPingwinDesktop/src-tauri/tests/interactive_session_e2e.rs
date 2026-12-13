@@ -226,3 +226,55 @@ fn e2e_09_cancel_all_on_exit() {
     assert_eq!(results.len(), 3, "退出时应取消所有会话");
     assert!(results.iter().all(|(_, o)| *o != TerminateOutcome::Failed));
 }
+
+// ─── Phase 5：会话恢复与取消语义 ────────────────────────────────────────────
+
+#[test]
+fn e2e_10_active_session_is_restorable() {
+    let reg = new_registry();
+    assert!(
+        reg.active_snapshot().is_none(),
+        "没有会话时不应返回可恢复会话"
+    );
+    let id = reg.start_opencode(None, 40, 120).unwrap();
+    assert!(wait_ready(&reg, &id, 3000));
+
+    let snap = reg.active_snapshot().expect("运行中的会话应可恢复");
+    assert_eq!(snap.session_id, id, "恢复的必须是同一个 sessionId");
+    assert_eq!(
+        snap.status,
+        brewping_lib::services::interactive_session::controller::SessionStatus::Running
+    );
+    assert!(!snap.screen.text.is_empty(), "恢复快照必须带当前屏幕内容");
+
+    // 关闭面板不会停止会话：再次查询仍然拿得到同一个会话。
+    let again = reg.active_snapshot().expect("关闭面板后会话仍在");
+    assert_eq!(again.session_id, id);
+}
+
+#[test]
+fn e2e_11_terminated_session_is_not_restored() {
+    let reg = new_registry();
+    let id = reg.start_opencode(None, 40, 120).unwrap();
+    assert!(wait_ready(&reg, &id, 3000));
+    let outcome = reg.cancel(&id).unwrap();
+    assert_ne!(outcome, TerminateOutcome::Failed);
+    // 终态会话不得被当成"运行中"恢复（避免 UI 显示 Running 但进程已死）。
+    assert!(reg.active_snapshot().is_none());
+}
+
+#[test]
+fn e2e_12_output_is_consumed_incrementally_and_bounded() {
+    let reg = new_registry();
+    let id = reg.start_opencode(None, 24, 80).unwrap();
+    assert!(wait_ready(&reg, &id, 3000));
+    // 连续多轮输出后，快照的 rawBytes 单调增长；队列上界由 harness 单测守护。
+    let before = reg.status(&id).unwrap().screen.raw_bytes;
+    for _ in 0..20 {
+        reg.pump_all();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after = reg.status(&id).unwrap().screen.raw_bytes;
+    assert!(after >= before, "屏幕字节计数不应回退");
+    reg.cancel(&id).unwrap();
+}

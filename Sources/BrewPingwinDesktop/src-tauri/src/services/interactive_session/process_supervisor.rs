@@ -17,6 +17,8 @@ pub enum TerminateOutcome {
     Forced,
     AlreadyExited,
     Failed,
+    /// 取消进行中（重复点击）——**不是**成功，前端应保持"正在停止"。
+    InProgress,
     /// 平台不支持交互式终止（Windows：Job Object 未实现）。
     UnsupportedPlatform,
 }
@@ -95,12 +97,17 @@ impl ProcessSupervisor {
         self.alive.as_ref().map(|f| f()).unwrap_or(false)
     }
 
-    /// 完整终止序列。幂等：已终止返回 AlreadyExited。
+    /// 完整终止序列。
+    ///
+    /// 语义修正（Phase 5）：
+    /// - `terminated` **只在实际成功结束后**置位；首次信号失败时保持 false，
+    ///   允许重试 —— 不再"第一次就假装 AlreadyExited"。
+    /// - 存活判定用「leader 或进程组内仍有进程」，leader 退出 ≠ 组已清空。
+    /// - 结束后**再次确认**进程组消失；仍在 → `Failed`（绝不谎报 Cancelled）。
     pub fn terminate(&mut self) -> TerminateOutcome {
         if self.terminated {
             return TerminateOutcome::AlreadyExited;
         }
-        self.terminated = true;
 
         #[cfg(windows)]
         {
@@ -108,51 +115,106 @@ impl ProcessSupervisor {
         }
         #[cfg(not(windows))]
         {
-            if !self.still_alive() {
+            if !self.group_alive() {
+                self.terminated = true;
                 return TerminateOutcome::AlreadyExited;
             }
-            // 1) 优雅：SIGTERM 到整个进程组。
-            if !signal_group(self.pgid, libc::SIGTERM) {
+            // 安全闸门：绝不能对自己所在的进程组发信号（会杀掉 App 本身）。
+            if self.pgid <= 1 || self.pgid == unsafe { libc::getpgrp() } {
                 return TerminateOutcome::Failed;
             }
-            // 2) 等待优雅退出。
-            if wait_until_dead(&self.alive, self.cfg.graceful_wait, self.cfg.poll_interval) {
+            // 1) 优雅：SIGTERM 到整个进程组。ESRCH 表示组已消失 → 成功。
+            match signal_group(self.pgid, libc::SIGTERM) {
+                Ok(()) => {}
+                Err(SignalErr::Gone) => {
+                    self.terminated = true;
+                    return TerminateOutcome::AlreadyExited;
+                }
+                Err(SignalErr::Other) => return TerminateOutcome::Failed,
+            }
+            // 2) 等待整组退出（不是只看 leader）。
+            if self.wait_group_gone(self.cfg.graceful_wait) {
+                self.terminated = true;
                 return TerminateOutcome::Graceful;
             }
             // 3) 超时：SIGKILL 整个进程组。
-            if !signal_group(self.pgid, libc::SIGKILL) {
-                return TerminateOutcome::Failed;
+            match signal_group(self.pgid, libc::SIGKILL) {
+                Ok(()) => {}
+                Err(SignalErr::Gone) => {
+                    self.terminated = true;
+                    return TerminateOutcome::Graceful;
+                }
+                Err(SignalErr::Other) => return TerminateOutcome::Failed,
             }
-            // 4) 等待强制退出。
-            if wait_until_dead(&self.alive, self.cfg.forced_wait, self.cfg.poll_interval) {
+            // 4) 等待强制退出。**必须组内无残留**才算成功。
+            if self.wait_group_gone(self.cfg.forced_wait) {
+                self.terminated = true;
                 TerminateOutcome::Forced
             } else {
                 TerminateOutcome::Failed
             }
         }
     }
-}
 
-#[cfg(unix)]
-fn signal_group(pgid: i32, sig: libc::c_int) -> bool {
-    if pgid <= 0 {
-        return false;
-    }
-    unsafe { libc::kill(-pgid, sig) == 0 }
-}
-
-#[cfg(unix)]
-fn wait_until_dead(alive: &Option<AliveFn>, timeout: Duration, poll: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let is_alive = alive.as_ref().map(|f| f()).unwrap_or(false);
-        if !is_alive {
+    /// 进程组是否还有活着的进程（含 leader 尚未回收的情况）。
+    ///
+    /// `kill(-pgid, 0)`：0 表示"组内至少有一个进程"；EPERM 也表示存在（只是无权限）；
+    /// ESRCH 表示组已不存在。leader 的 `try_wait` 单独算，因为僵尸在被回收前
+    /// 仍占着 pid（`kill` 对僵尸返回 0，但我们已经 reap 掉了）。
+    #[cfg(unix)]
+    fn group_alive(&self) -> bool {
+        if self.pgid <= 0 {
+            return self.still_alive();
+        }
+        if self.still_alive() {
             return true;
         }
-        if Instant::now() >= deadline {
-            return false;
+        let rc = unsafe { libc::kill(-self.pgid, 0) };
+        if rc == 0 {
+            return true;
         }
-        std::thread::sleep(poll);
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    fn group_alive(&self) -> bool {
+        self.still_alive()
+    }
+
+    #[cfg(unix)]
+    fn wait_group_gone(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.group_alive() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(self.cfg.poll_interval);
+        }
+    }
+}
+
+#[cfg(unix)]
+enum SignalErr {
+    /// 进程组已不存在（ESRCH）——是可接受的"已经结束"。
+    Gone,
+    /// 其他错误（EPERM 等）：不能当作成功。
+    Other,
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), SignalErr> {
+    if pgid <= 1 {
+        return Err(SignalErr::Other);
+    }
+    let rc = unsafe { libc::kill(-pgid, sig) };
+    if rc == 0 {
+        return Ok(());
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Err(SignalErr::Gone),
+        _ => Err(SignalErr::Other),
     }
 }
 

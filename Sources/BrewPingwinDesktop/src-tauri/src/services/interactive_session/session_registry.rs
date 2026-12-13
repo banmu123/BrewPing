@@ -31,6 +31,8 @@ impl SessionRegistryError {
 
 pub struct SessionRegistry {
     sessions: Mutex<HashMap<String, PtySessionController>>,
+    /// 最近一次启动的会话 id（用于"重新打开面板时恢复哪一个"）。
+    last_started: Mutex<Option<String>>,
 }
 
 impl Default for SessionRegistry {
@@ -43,6 +45,7 @@ impl SessionRegistry {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            last_started: Mutex::new(None),
         }
     }
 
@@ -78,6 +81,7 @@ impl SessionRegistry {
 
         let mut map = self.sessions.lock().unwrap();
         map.insert(id.clone(), ctrl);
+        *self.last_started.lock().unwrap() = Some(id.clone());
         Ok(id)
     }
 
@@ -129,6 +133,24 @@ impl SessionRegistry {
             .get(session_id)
             .ok_or_else(|| SessionRegistryError::NotFound(session_id.into()))?;
         Ok(ctrl.snapshot())
+    }
+
+    /// 可恢复的活动会话：优先返回最近启动且**非终态**的会话。
+    ///
+    /// 产品语义（Phase 5）：关闭面板 ≠ 停止会话。前端重新挂载时先问这里，
+    /// 有活动会话就恢复它，绝不重复启动一个新的 OpenCode。
+    pub fn active_snapshot(&self) -> Option<SessionSnapshot> {
+        let map = self.sessions.lock().unwrap();
+        let last = self.last_started.lock().unwrap().clone();
+        if let Some(id) = last {
+            if let Some(ctrl) = map.get(&id) {
+                if !ctrl.is_terminal() {
+                    return Some(ctrl.snapshot());
+                }
+            }
+        }
+        // 最近一个已结束（比如用户刚停掉）则不恢复；避免旧会话被当成运行中。
+        None
     }
 
     /// 泵所有会话的输出，返回 (session_id, events) 列表。

@@ -157,10 +157,12 @@ impl PtySessionController {
     /// 由 Registry 后台任务调用；不在 UI 线程阻塞。
     pub fn pump(&mut self) -> Vec<SessionEvent> {
         let mut out = Vec::new();
-        let log = self.harness.log();
-        let already = self.screen.raw_bytes() as usize;
-        if log.total_bytes > already {
-            self.screen.process(&log.raw[already..]);
+        // Phase 5：按块增量消费（每次最多 MAX_CHUNKS_PER_PUMP 块），处理完即丢；
+        // 不再 clone 整份历史输出（Phase 4 的 O(累计输出) 每次 pump 已移除）。
+        let chunks = self.harness.drain_chunks();
+        let got_output = !chunks.is_empty();
+        for chunk in chunks {
+            self.screen.process(&chunk);
         }
 
         let alive = self.harness.try_wait_code().is_none();
@@ -181,6 +183,14 @@ impl PtySessionController {
             return out;
         }
 
+        if got_output && next == self.last_ready {
+            // 输出在变但就绪态没变（例如 TUI 持续重绘）也要推快照，
+            // 否则界面会停在第一帧。
+            out.push(SessionEvent::ScreenUpdated {
+                snapshot: snap.clone(),
+                ready: next,
+            });
+        }
         if next != self.last_ready {
             out.push(SessionEvent::ScreenUpdated {
                 snapshot: snap.clone(),
@@ -217,14 +227,16 @@ impl PtySessionController {
 
     /// 路径 B：取消会话（真正的任务取消），幂等。
     pub fn cancel(&mut self) -> TerminateOutcome {
+        // 只有真正结束的会话才直接 AlreadyExited；Failed 允许重试（上次信号可能失败），
+        // Cancelling 期间重复点击返回 InProgress（不能谎报"已停止"）。
         if matches!(
             self.status,
-            SessionStatus::Cancelled | SessionStatus::Exited | SessionStatus::Failed
+            SessionStatus::Cancelled | SessionStatus::Exited
         ) {
             return TerminateOutcome::AlreadyExited;
         }
         if self.status == SessionStatus::Cancelling {
-            return TerminateOutcome::AlreadyExited; // 取消进行中不重复执行。
+            return TerminateOutcome::InProgress;
         }
         self.cancel_count += 1;
         self.status = SessionStatus::Cancelling;
@@ -233,6 +245,8 @@ impl PtySessionController {
             TerminateOutcome::Graceful
             | TerminateOutcome::Forced
             | TerminateOutcome::AlreadyExited => SessionStatus::Cancelled,
+            // 理论上不可达（Cancelling 已在入口拦截），保持状态机自洽。
+            TerminateOutcome::InProgress => SessionStatus::Cancelling,
             TerminateOutcome::Failed | TerminateOutcome::UnsupportedPlatform => {
                 SessionStatus::Failed
             }

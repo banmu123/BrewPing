@@ -37,6 +37,7 @@ export type TerminateOutcome =
   | "forced"
   | "alreadyExited"
   | "failed"
+  | "inProgress"
   | "unsupportedPlatform";
 
 export type InteractiveInput =
@@ -76,6 +77,16 @@ export async function cancelInteractive(sessionId: string): Promise<TerminateOut
 
 export async function getInteractiveStatus(sessionId: string): Promise<SessionSnapshot> {
   return invoke<SessionSnapshot>("get_interactive_session_status", { sessionId });
+}
+
+/**
+ * 可恢复的活动交互会话（Phase 5）。
+ *
+ * 关闭面板 ≠ 停止会话：重新打开 / WebView reload 后先问后端要快照，
+ * 有活动会话就恢复，绝不重复启动一个新的 OpenCode。
+ */
+export async function getActiveInteractiveSession(): Promise<SessionSnapshot | null> {
+  return invoke<SessionSnapshot | null>("get_active_interactive_session");
 }
 
 export const INTERACTIVE_EVENT_PREFIX = "interactive-session://";
