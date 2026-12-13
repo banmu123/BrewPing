@@ -10,6 +10,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+# 测试专用 mock TUI 进程（仅 Phase 4 集成测试用；不进产品运行路径）。
+[[bin]]
+name = "pty-mock-tui"
+path = "tests/fixtures/mock_tui.rs"
+test = false
+
 [dependencies]
 # 🚨 钉死 2.11.5，不写 `"2"`：新增 updater 插件时 `"2"` 会把 tauri 顶到 2.13
 # （连带 wry / webview2-com / windows 全套升级），而 Windows 构建本阶段无法验证。
@@ -50,6 +56,12 @@ futures = "0.3"
 bytes = "1"
 # cli_takeover 写 Codex config.toml（保注释保格式的编辑式写入）
 toml_edit = "0.22"
+# 交互式 PTY 会话（默认关闭的实验功能）：精确固定版本，与 Phase 2/3 Spike 一致。
+# 只用于 interactive_session 模块；不改既有 headless 执行路径。
+portable-pty = "=0.9.0"
+vt100 = "=0.18.1"
+libc = "=0.2.191"
+anyhow = "=1.0.105"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

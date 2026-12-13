@@ -537,3 +537,99 @@
   margin: 1.25rem 0 !important;
   overflow-x: auto; overflow-y: hidden;
 }
+
+/* ── 交互式 PTY 终端面板（Phase 4 实验功能）──────────────────────────────── */
+.interactive-terminal {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 32px));
+  height: min(520px, calc(100vh - 80px));
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.18);
+  overflow: hidden;
+}
+.interactive-terminal__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-bottom: 1px solid hsl(var(--border) / 0.6);
+  font-size: 12px;
+  font-weight: 600;
+}
+.interactive-terminal__head .icon-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: hsl(var(--muted-foreground));
+}
+.interactive-terminal__head .icon-btn:hover { background: hsl(var(--accent)); }
+.interactive-terminal__status {
+  padding: 4px 12px;
+  font-size: 11px;
+  color: hsl(var(--muted-foreground));
+}
+.interactive-terminal__status[data-phase="cancelled"] { color: hsl(var(--success)); }
+.interactive-terminal__status[data-phase="cancelFailed"],
+.interactive-terminal__status[data-phase="failed"],
+.interactive-terminal__status[data-phase="exited"] { color: hsl(var(--destructive, var(--warning))); }
+.interactive-terminal__error {
+  padding: 4px 12px;
+  font-size: 11px;
+  color: hsl(var(--destructive, var(--warning)));
+}
+.interactive-terminal__screen {
+  flex: 1;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.35;
+  background: hsl(var(--terminal-bg));
+  color: hsl(var(--terminal-foreground));
+}
+.interactive-terminal__input {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid hsl(var(--border) / 0.6);
+}
+.interactive-terminal__input input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-size: 12px;
+}
+.interactive-terminal__input button,
+.interactive-terminal__start {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+.interactive-terminal__input button:disabled { opacity: 0.45; cursor: not-allowed; }
+.interactive-terminal__stop { display: inline-flex; align-items: center; gap: 4px; }
+.interactive-terminal__start { margin: 0 10px 8px; }
+.interactive-terminal__hint {
+  padding: 0 10px 8px;
+  font-size: 10px;
+  color: hsl(var(--muted-foreground));
+}

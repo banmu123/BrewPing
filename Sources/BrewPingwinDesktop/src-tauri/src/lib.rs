@@ -1,6 +1,7 @@
 #![allow(dead_code, unused_variables)]
 
-mod services;
+// services 模块公开：供 Phase 4 集成测试（tests/interactive_session_e2e.rs）调用真实后端逻辑。
+pub mod services;
 
 use services::agent_discovery::{AgentEntry, AgentEntryApi};
 use services::approval_gate::{ApprovalGate, ApprovalMode};
@@ -17,6 +18,7 @@ use services::terminal_state::{AgentTerminalState, TerminalManager};
 use services::workdir_prefs::WorkdirPrefs;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 
@@ -73,6 +75,8 @@ pub struct DesktopCore {
     pub model_providers: Arc<ModelProviderStore>,
     /// 模型转发代理管理器（按 model_providers 的开关/端口启停）。
     pub model_proxy: Arc<ModelProxyManager>,
+    /// 交互式 PTY 会话注册表（默认关闭的实验功能；headless 路径不受影响）。
+    pub interactive: Arc<services::interactive_session::session_registry::SessionRegistry>,
 }
 
 // ─── Pairing payload ─────────────────────────────────────────────────────────
@@ -383,6 +387,103 @@ async fn switch_active_agent(
     log::info!("Active agent switched to: {}", agent_id);
     let _ = app.emit("active-agent-changed", &agent_id);
     Ok(())
+}
+
+// ── 交互式 PTY 会话 IPC（默认关闭的实验功能，Phase 4）────────────────────────
+// 安全约束：前端不能指定可执行文件 / shell 命令 / 任意字节；会话 ID 后端生成；
+// 启动命令由后端从 agent_discovery 的已验证路径构建（见 opencode_adapter）。
+
+use services::interactive_session::controller::TerminalInput as IpcTerminalInput;
+use services::interactive_session::process_supervisor::TerminateOutcome as IpcTerminateOutcome;
+use services::interactive_session::session_registry::SessionRegistryError;
+
+/// 前端传入的结构化输入（不接受任意字节数组，防止注入控制序列）。
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum InteractiveInputDto {
+    Text { text: String },
+    Paste { text: String },
+    Enter,
+    CtrlC,
+    Escape,
+    ArrowUp,
+    ArrowDown,
+}
+
+impl From<InteractiveInputDto> for IpcTerminalInput {
+    fn from(d: InteractiveInputDto) -> Self {
+        match d {
+            InteractiveInputDto::Text { text } => IpcTerminalInput::Text(text),
+            InteractiveInputDto::Paste { text } => IpcTerminalInput::Paste(text),
+            InteractiveInputDto::Enter => IpcTerminalInput::Enter,
+            InteractiveInputDto::CtrlC => IpcTerminalInput::CtrlC,
+            InteractiveInputDto::Escape => IpcTerminalInput::Escape,
+            InteractiveInputDto::ArrowUp => IpcTerminalInput::ArrowUp,
+            InteractiveInputDto::ArrowDown => IpcTerminalInput::ArrowDown,
+        }
+    }
+}
+
+fn registry_err(e: &SessionRegistryError) -> String { e.message() }
+
+/// 启动 OpenCode 交互式会话。默认前端不调用（实验功能，默认关闭）。
+/// 可执行文件由后端从已发现的 OpenCode 配置解析；前端零输入路径/命令。
+#[tauri::command]
+async fn start_opencode_interactive(
+    core: tauri::State<'_, DesktopCore>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+) -> Result<String, String> {
+    // 显式实验开关：默认关闭。未设置环境变量时拒绝启动交互模式。
+    if std::env::var("BREWPING_INTERACTIVE_PTY_EXPERIMENTAL").ok().as_deref() != Some("1") {
+        return Err("interactive PTY is disabled (experimental feature)".into());
+    }
+    let opencode_path = core.state.agents.read().await.iter()
+        .find(|a| a.id == "opencode")
+        .and_then(|a| a.executable.clone());
+    let rows = rows.unwrap_or(40).clamp(10, 100);
+    let cols = cols.unwrap_or(120).clamp(20, 300);
+    core.interactive.start_opencode(opencode_path.as_deref(), rows, cols)
+        .map_err(|e| registry_err(&e))
+}
+
+#[tauri::command]
+async fn write_opencode_input(
+    core: tauri::State<'_, DesktopCore>,
+    session_id: String,
+    input: InteractiveInputDto,
+) -> Result<(), String> {
+    core.interactive.write_input(&session_id, input.into()).map_err(|e| registry_err(&e))
+}
+
+#[tauri::command]
+async fn resize_opencode_terminal(
+    core: tauri::State<'_, DesktopCore>,
+    session_id: String,
+    rows: u16,
+    cols: u16,
+) -> Result<(), String> {
+    if !(10..=100).contains(&rows) || !(20..=300).contains(&cols) {
+        return Err("terminal size out of range (rows 10-100, cols 20-300)".into());
+    }
+    core.interactive.resize(&session_id, rows, cols).map_err(|e| registry_err(&e))
+}
+
+/// 取消会话（幂等）。前端据 outcome 显示取消成功/失败，不提前显示成功。
+#[tauri::command]
+async fn cancel_opencode_interactive(
+    core: tauri::State<'_, DesktopCore>,
+    session_id: String,
+) -> Result<IpcTerminateOutcome, String> {
+    core.interactive.cancel(&session_id).map_err(|e| registry_err(&e))
+}
+
+#[tauri::command]
+async fn get_interactive_session_status(
+    core: tauri::State<'_, DesktopCore>,
+    session_id: String,
+) -> Result<services::interactive_session::controller::SessionSnapshot, String> {
+    core.interactive.status(&session_id).map_err(|e| registry_err(&e))
 }
 
 /// Send a command to a conversation (matches macOS sendInput).
@@ -1467,11 +1568,42 @@ pub fn run() {
                 env_setup,
                 model_providers: model_providers.clone(),
                 model_proxy: model_proxy.clone(),
+                interactive: Arc::new(services::interactive_session::session_registry::SessionRegistry::new()),
             };
 
             // 句柄不再在 setup 里手工克隆：服务启停统一走
             // `start_services_with_ui` / `shutdown_services_async`（内部从 State 取）
+            // 交互式会话注册表要在 manage 前取出 Arc，供后台事件桥接任务使用。
+            let interactive_registry = Arc::clone(&core.interactive);
             app.manage(core);
+
+            // 交互式 PTY 事件桥接：后台任务周期 pump 所有会话，合并后发 Tauri Event。
+            // 不在 UI 线程阻塞；终态事件不丢失，屏幕快照合并防无界事件洪流。
+            {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let batches: Vec<(String, Vec<services::interactive_session::controller::SessionEvent>)> = {
+                            // pump 是同步的（PTY reader 已在独立线程），放到 blocking 池避免阻塞 runtime。
+                            let reg = Arc::clone(&interactive_registry);
+                            tokio::task::spawn_blocking(move || reg.pump_all())
+                                .await
+                                .unwrap_or_else(|_| Vec::new())
+                        };
+                        for (sid, events) in batches {
+                            use services::interactive_session::events::{coalesce, to_tauri_event, EVENT_PREFIX};
+                            for ev in coalesce(&events) {
+                                let (name, payload) = to_tauri_event(&sid, ev);
+                                let _ = app_handle.emit(&format!("{EVENT_PREFIX}{name}"), payload);
+                            }
+                        }
+                        // 清理已终止且 reader 结束的会话（释放资源）。
+                        let reg = Arc::clone(&interactive_registry);
+                        let _ = tokio::task::spawn_blocking(move || reg.reap_finished()).await;
+                    }
+                });
+            }
 
             // 主窗口底色：decorations=false，WebView2 首帧渲染前是纯白，
             // 设成应用自身的奶白（Latte background #FBF8F4），消除「白屏感」。
@@ -1676,6 +1808,11 @@ pub fn run() {
             switch_active_agent,
             send_command,
             clear_terminal,
+            start_opencode_interactive,
+            write_opencode_input,
+            resize_opencode_terminal,
+            cancel_opencode_interactive,
+            get_interactive_session_status,
             get_agent_models,
             set_default_model,
             get_agent_workdir,
@@ -1752,6 +1889,9 @@ pub async fn shutdown_services_async(app: &tauri::AppHandle) {
     let Some(core) = app.try_state::<DesktopCore>() else {
         return;
     };
+    // 退出前取消所有交互式 PTY 会话（阻塞终止在 blocking 池，避免阻塞 async runtime）。
+    let registry = Arc::clone(&core.interactive);
+    let _ = tokio::task::spawn_blocking(move || registry.cancel_all()).await;
     services::lifecycle::stop_services(&services::lifecycle::ServiceHandles::from_core(&core)).await;
 }
 

@@ -50,6 +50,7 @@ import {
   setConversationApprovalMode,
   setConversationModel,
 } from "./api/tauri";
+import { InteractiveTerminal } from "./components/interactive-terminal";
 import type {
   DesktopStatus,
   AgentTerminalState,
@@ -272,6 +273,8 @@ export default function App() {
     });
   }, []);
   const [dockOpen, setDockOpen] = useState(false);
+  // 交互式 PTY 终端面板（Phase 4 实验功能，后端默认关闭；打开面板不等于启动会话）。
+  const [interactiveOpen, setInteractiveOpen] = useState(false);
   // ─── 多对话状态（后端 conversation store 为权威，方案 P4） ─────────────────
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   /// 侧栏目录过滤：ALL_DIRS（全部）/ UNBOUND（未绑定）/ 具体目录路径。
@@ -1267,6 +1270,16 @@ export default function App() {
                     >
                       <SquareTerminal size={15} />
                     </button>
+                    <button
+                      className={cn(
+                        "flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+                        interactiveOpen && "bg-accent text-primary",
+                      )}
+                      onClick={() => setInteractiveOpen(!interactiveOpen)}
+                      title="OpenCode Interactive Terminal (experimental) / OpenCode 交互终端（实验）"
+                    >
+                      <Bot size={15} />
+                    </button>
                   </div>
                 </div>
               }
@@ -1358,6 +1371,8 @@ export default function App() {
           }}
         />
       )}
+      {/* 交互式 PTY 终端面板（实验功能：后端默认关闭，打开面板不会启动会话） */}
+      {interactiveOpen && <InteractiveTerminal onClose={() => setInteractiveOpen(false)} />}
     </div>
   );
 }

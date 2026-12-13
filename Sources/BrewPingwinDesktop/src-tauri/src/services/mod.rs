@@ -13,6 +13,7 @@ pub mod env_setup;
 pub mod folder_api;
 pub mod folder_browser;
 pub mod http_server;
+pub mod interactive_session;
 pub mod lan_address;
 pub mod lifecycle;
 pub mod mdns_broadcast;
