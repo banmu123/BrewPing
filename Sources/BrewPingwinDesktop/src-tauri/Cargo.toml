@@ -2,6 +2,10 @@
 name = "brewping-desktop"
 version = "0.1.0"
 edition = "2021"
+# 🚨 必须显式指定默认 bin：Phase 4 加了测试用 [[bin]] pty-mock-tui 后，
+# Tauri CLI 无法自动判断主程序，`tauri build` 会直接报
+# "failed to find main binary"（.app 根本打不出来）。
+default-run = "brewping-desktop"
 
 [lib]
 name = "brewping_lib"

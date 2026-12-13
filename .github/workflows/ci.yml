@@ -7,6 +7,8 @@ on:
       # 第二轮修复分支：每次 push 自动跑六个 job，
       # 否则 Windows 的 socket / NSIS+MSI 测试只有 YAML 没有真实执行。
       - fix/tauri-release-win-socket
+      # Phase 5：Tauri macOS 产品就绪分支，push 即跑六个 job
+      - feature/tauri-macos-product-readiness-20261213
   pull_request:
     branches: [main]
   workflow_dispatch:
