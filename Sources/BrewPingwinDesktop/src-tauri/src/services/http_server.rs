@@ -3513,11 +3513,13 @@ mod tests {
     async fn message_with_conversation_id_routes_explicitly() {
         let srv = spawn_server().await;
         let bat = install_echo_opencode(&srv).await;
-        post(srv.port, "/api/session/start", "");
+        // 用两次 start 的直接返回值拿 id，不要依赖 list(true)[1] 的排序：
+        // CI 上列表顺序变化会把 first 指到 active 对话，导致偶发失败。
+        let (_, first_resp) = post(srv.port, "/api/session/start", "");
+        let first = first_resp["sessionId"].as_str().unwrap().to_string();
         let (_, v) = post(srv.port, "/api/session/start", "");
         let other = v["sessionId"].as_str().unwrap().to_string(); // 新 active
-                                                                  // 第一个对话不是 active
-        let first = srv.state.conversations.list(true)[1].id.clone();
+        assert_ne!(first, other, "两次 start 必须产生不同对话");
 
         let (code, v) = post(
             srv.port,

@@ -79,7 +79,9 @@ jobs:
   windows:
     name: Windows desktop · Rust tests + typecheck
     runs-on: windows-latest
-    timeout-minutes: 60
+    # 首次 Windows runner 没有 cargo 缓存：cargo test 编译 tauri 全家桶 + 本项目的
+    # 测试二进制会超过 60min，上一轮 CI 正好在 Rust tests 步骤被超时取消。
+    timeout-minutes: 120
     env:
       # 测试构建隔离：不碰 runner 用户的 ~/.brewping（正式数据目录）与默认 8787。
       # 仅使用 job 级可用的 github 上下文（runner 上下文在这里不可用）。
