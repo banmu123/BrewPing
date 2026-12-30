@@ -77,7 +77,7 @@
 | `cargo build --release --locked` | **PASS**（1m54s） |
 | `npx tauri build --config tauri.macos.conf.json --bundles app` | **PASS**（ad-hoc 签名；公证凭据缺失 = 既有 BLOCKED） |
 | `check-desktop-version.mjs` / `check-tauri-release-config.mjs` / `check-update-channel.mjs` / `check-workflow-injection.mjs` / `updater-manifest.mjs --self-test` | **全部 PASS（EXIT=0）** |
-| Windows 构建/安装包 | **BLOCKED（本机非 Windows）**——由 CI Windows job 真跑（见 §D） |
+| Windows 构建/安装包 | **BLOCKED → CI 实测：Windows job 两次被超时取消（见 §D CI 修复）**——本机非 Windows；macOS job 的同构 Rust 测试全绿 |
 
 ### 真实运行验证矩阵（macOS，真实 .app 经 LaunchServices `open -n` 启动，LSEnvironment 隔离 BREWPING_HOME=/tmp/bp-gui-6c、BREWPING_PORT=18898）
 
@@ -108,6 +108,24 @@
 - `git diff --stat`：11 文件，+673/−21（另有新增 proc_control.rs ≈460 行与本报告）
 - 推送与 CI：见当日日志/会话总结（推送后于 Actions 确认 macOS/Windows/Swift/iOS/Android/Hygiene 六 job）
 - **CI 已知修复项**：任务引用的 Run `49116979408`（Repository Hygiene「Tauri release config resolves correctly」）的失败由 `789a171` 修复且已在 origin；本分支在**最新基线**上该脚本本地实测 PASS。
+
+### CI 实测记录（本分支 push 触发）
+
+**Run `52666029719`（head `0b1991d`）**：
+
+| Job | 结论 |
+|---|---|
+| Repository Hygiene（含 Tauri release config 自检） | **success** |
+| iOS + watchOS | **success** |
+| Swift core | **success** |
+| Android | **success** |
+| macOS desktop (Tauri) · Rust tests + build | **success**（15/15 steps） |
+| Windows desktop (Tauri) | **cancelled** —— 「Rust tests」步骤 ~103min 时撞 job 的 120min 上限 |
+
+**Windows 超时根因与修复**（`fix(ci)` 提交）：
+- 两次实测证据：run `49129834295`（上轮分支，timeout 60min）Rust tests 59.3min 被砍；本 run（timeout 120min）Rust tests ~103min 再次被砍。Windows runner **无 cargo 缓存**，每次全量冷编译 tauri 全家桶 dev-deps，其后还有 cargo check、release 构建、NSIS/MSI —— 总和超过 120min。
+- 修复：windows job 加 `Swatinem/rust-cache@v2`（workspaces=src-tauri，key 含 Cargo.lock/rustc 版本，消除冷编译根因）+ `timeout-minutes: 120→180`（覆盖首次写缓存 run 的极端水位）。macOS job 已稳定全绿（~25min），按「无证据不动」不加缓存。
+- 修复后重跑结果见当日会话记录/Actions 页。
 
 ## 停止条件核对
 
