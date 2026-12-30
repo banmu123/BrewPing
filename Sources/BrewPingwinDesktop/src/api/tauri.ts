@@ -111,6 +111,20 @@ export async function sendCommand(
 }
 
 /**
+ * 取消一条 headless 命令（真实进程树终止，P1-03）。
+ *
+ * 返回 `status`：
+ * - `"cancelling"` —— 终止已发起，终态由后端写入（busy 随 conversations-changed 解除）；
+ * - `"cancelled"` —— 排队期取消，终态已写入；
+ * - `success:false` + `"command already finished"` —— 命令已终态，直接恢复 UI 即可。
+ */
+export async function cancelCommand(
+  commandId: string,
+): Promise<{ success: boolean; status?: string }> {
+  return invoke("cancel_headless_command", { commandId });
+}
+
+/**
  * Clear the terminal output for an agent.
  */
 export async function clearTerminal(agentId: string): Promise<void> {

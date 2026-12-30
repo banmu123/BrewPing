@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Square } from "lucide-react";
 import type { TranscriptEntry } from "../../api/types";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { cn } from "../../lib/utils";
@@ -123,6 +123,7 @@ export function ChatView({
   draft,
   onDraftChange,
   onSend,
+  onStop,
   composerToolbar,
   composerTopBar,
 }: {
@@ -135,6 +136,9 @@ export function ChatView({
   draft: string;
   onDraftChange: (text: string) => void;
   onSend: (text: string) => Promise<void>;
+  /** 停止当前命令（P1-03 真实进程树终止）。仅当存在可取消的调度指针时提供；
+   * 交互式 PTY 的停止走终端面板自己的按钮，与此处无关。 */
+  onStop?: () => void;
   /** composer 内的工具栏（agent / 模型 / 授权切换） */
   composerToolbar?: ReactNode;
   /** composer 卡片上方的独立条（工作目录选择），与卡片同宽 */
@@ -204,24 +208,38 @@ export function ChatView({
               rows={2}
               className={COMPOSER_TEXTAREA_CLASS}
             />
-            {/* 工具栏行：左侧 agent / 模型 / 授权，右侧终端开关 + 圆形发送钮 */}
+            {/* 工具栏行：左侧 agent / 模型 / 授权，右侧终端开关 + 圆形发送/停止钮 */}
             <div className="flex items-center gap-0.5 px-2 pb-2">
               {composerToolbar}
-              <button
-                type="button"
-                aria-label={t("chat.send")}
-                title={t("chat.sendTitle")}
-                disabled={!canSend}
-                onClick={() => void submit()}
-                className={cn(
-                  "ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors",
-                  canSend
-                    ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-xs"
-                    : "bg-muted text-muted-foreground/60 cursor-not-allowed",
-                )}
-              >
-                <ArrowUp size={16} strokeWidth={2.4} />
-              </button>
+              {isBusy && onStop ? (
+                // busy：发送钮切换为停止钮（P1-03）。点击后终态由后端写入并
+                // 经 conversations-changed 广播解除 busy，前端不做乐观状态。
+                <button
+                  type="button"
+                  aria-label={t("chat.stop")}
+                  title={t("chat.stopTitle")}
+                  onClick={() => onStop()}
+                  className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/90 shadow-xs"
+                >
+                  <Square size={12} strokeWidth={2.4} className="fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={t("chat.send")}
+                  title={t("chat.sendTitle")}
+                  disabled={!canSend}
+                  onClick={() => void submit()}
+                  className={cn(
+                    "ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors",
+                    canSend
+                      ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-xs"
+                      : "bg-muted text-muted-foreground/60 cursor-not-allowed",
+                  )}
+                >
+                  <ArrowUp size={16} strokeWidth={2.4} />
+                </button>
+              )}
             </div>
           </div>
         </div>

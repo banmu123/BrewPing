@@ -27,6 +27,7 @@ pub mod pairing_store;
 pub mod paths;
 pub mod pi_config;
 pub mod proc;
+pub mod proc_control;
 pub mod provider_catalog;
 pub mod single_instance;
 pub mod terminal_state;

@@ -226,6 +226,23 @@ async fn fail_command(
     emit(state, "terminal-updated", serde_json::json!({}));
 }
 
+/// 流式输出累积上限（单条流）：防止失控 CLI（如日志循环）把内存打爆。
+/// 超限后停止累积，末帧与最终转录带截断标记；终端逐行回显不受影响。
+const MAX_STREAM_ACCUM_BYTES: usize = 4 * 1024 * 1024;
+
+/// 把字符串截断到 `max` 字节以内（按字符边界回退），返回是否发生了截断。
+fn cap_accum(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut idx = max;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    s.truncate(idx);
+    true
+}
+
 /// 执行一条已入队的命令：预检 → spawn → 转录写入 → 状态写回。
 /// 调用方（submit_command）负责：insert_pending、用户消息转录、`latest_command_id` 设置。
 pub async fn execute_agent_command(
@@ -239,6 +256,18 @@ pub async fn execute_agent_command(
     // 再把状态置为 working —— 排队中的命令对轮询端保持 `queued`，
     // 转录里的回复严格按提交顺序落库（tokio Mutex 为 FIFO 公平队列）。
     let _exec_guard = state.exec_lock.lock().await;
+
+    // ── 排队期取消检查（P1-03）───────────────────────────────────────────────
+    // 命令在排队（尚未 spawn）时就被用户取消：取消入口已写入 cancelled 终态。
+    // 这里必须**取走标记并直接返回**——绝不能把已取消的命令再置 working 执行，
+    // 否则取消被执行覆盖，用户会看到"明明停了却又跑起来"。
+    if state
+        .headless_procs
+        .take_cancelled_before_start(&command_id)
+    {
+        log::info!("[Agent] command {command_id} cancelled while queued — skip execution");
+        return;
+    }
 
     let start = std::time::Instant::now();
     state.command_store.set_working(&command_id).await;
@@ -355,6 +384,9 @@ pub async fn execute_agent_command(
     let tx_blocking = tx.clone();
     let exec_clone = executable.clone();
     let workdir_clone = workdir.clone();
+    // 取消注册表句柄 + 命令 ID：注册/终止都在阻塞闭包内同步完成。
+    let procs = state.headless_procs.clone();
+    let proc_command_id = command_id.clone();
 
     tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&exec_clone);
@@ -370,6 +402,13 @@ pub async fn execute_agent_command(
         // macOS 从 Finder 启动时进程 PATH 只有 /usr/bin:/bin，nvm/Homebrew 的
         // `#!/usr/bin/env node` shim 必须靠这份 PATH 才能解析到 node。
         cmd.env("PATH", crate::services::agent_discovery::runtime_path_env());
+        // ★ P1-03：独立进程组（pgid == 子 pid）。取消时 kill(-pgid) 只命中
+        // 这条命令的进程树，绝不会误伤 App 自己所在的进程组。
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         // ★ 不留控制台窗口：CLI 多为 .cmd 包装，未加标志时每条命令弹一个黑窗。
         crate::services::proc::hide_console(&mut cmd);
@@ -383,6 +422,16 @@ pub async fn execute_agent_command(
                 return;
             }
         };
+
+        // ★ P1-03：spawn 成功即注册（阻塞闭包内同步完成，无异步窗口）。
+        // 先注册、后查排队取消标记：取消请求若落在 spawn 与注册之间，
+        // 下面的检查会接住并立即终止刚启动的进程树。
+        procs.register(&proc_command_id, child.id());
+        if procs.take_cancelled_before_start(&proc_command_id) {
+            log::info!("[Agent] command {proc_command_id} cancelled during spawn — killing now");
+            procs.mark_cancelled(&proc_command_id);
+            crate::services::proc_control::terminate_pid_now(child.id());
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -416,6 +465,9 @@ pub async fn execute_agent_command(
     // ── 增量消费：终端逐行回显 + 推给前端 ────────────────────────────────────
     let mut stdout_text = String::new();
     let mut stderr_text = String::new();
+    // 累积超限后停止追加（内存上界 = MAX_STREAM_ACCUM_BYTES），末尾补截断标记。
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
     let mut exit_code: Option<i32> = None;
     let mut spawn_error: Option<String> = None;
     // 行缓冲：数据块不保证在换行处切分，未凑齐一行的部分留到下一块。
@@ -427,8 +479,19 @@ pub async fn execute_agent_command(
     while let Some(ev) = rx.recv().await {
         match ev {
             ProcEvent::Out(chunk) => {
-                stdout_text.push_str(&chunk);
+                if !stdout_truncated {
+                    stdout_text.push_str(&chunk);
+                    if cap_accum(&mut stdout_text, MAX_STREAM_ACCUM_BYTES) {
+                        stdout_truncated = true;
+                        log::warn!("[Agent] {agent_id} stdout 超过 {MAX_STREAM_ACCUM_BYTES} 字节，停止累积（终端回显不受影响）");
+                    }
+                }
                 line_buf.push_str(&chunk);
+                // 单行无界保护：CLI 输出一段没有换行的巨量数据时，行缓冲也必须
+                // 有上界 —— 强制切行使它进入（有界的）终端行管线。
+                if line_buf.len() > crate::services::terminal_state::TERMINAL_LINE_MAX_BYTES {
+                    line_buf.push('\n');
+                }
 
                 // run 阶段依据（任务 §13）：记录「最后输出时刻」，stalled 由
                 // handle_get_message 据此权威判定（客户端绝不自己猜）。
@@ -459,7 +522,14 @@ pub async fn execute_agent_command(
                     last_emit = Some(std::time::Instant::now());
                 }
             }
-            ProcEvent::Err(chunk) => stderr_text.push_str(&chunk),
+            ProcEvent::Err(chunk) => {
+                if !stderr_truncated {
+                    stderr_text.push_str(&chunk);
+                    if cap_accum(&mut stderr_text, MAX_STREAM_ACCUM_BYTES) {
+                        stderr_truncated = true;
+                    }
+                }
+            }
             ProcEvent::Exited(code) => exit_code = Some(code),
             ProcEvent::SpawnFailed(msg) => spawn_error = Some(msg),
         }
@@ -479,6 +549,21 @@ pub async fn execute_agent_command(
 
     let elapsed = start.elapsed().as_secs_f64();
 
+    // ── 取消与终态（P1-03）──────────────────────────────────────────────────
+    // finish() 原子取出「是否被取消过」并移除注册：与 cancel() 互斥，无竞态窗口。
+    let was_cancelled = state.headless_procs.finish(&command_id);
+    // spawn 失败（从未注册）时排队取消标记的清理（一次性，防泄漏）。
+    let _ = state
+        .headless_procs
+        .take_cancelled_before_start(&command_id);
+    // 截断诚实告知：写进最终转录，用户能看到"输出被截断了"而不是静默丢失。
+    if stdout_truncated {
+        stdout_text.push_str("\n[output truncated: exceeded 4 MiB]");
+    }
+    if stderr_truncated {
+        stderr_text.push_str("\n[stderr truncated: exceeded 4 MiB]");
+    }
+
     // ── 终态落库（转录里仍然只有一条 assistant / error 条目，增量不写盘）────
     match spawn_error {
         Some(msg) => {
@@ -492,6 +577,45 @@ pub async fn execute_agent_command(
                 Some(elapsed),
             )
             .await;
+        }
+        None if was_cancelled => {
+            // ★ P1-03：用户取消的终态 —— 语义独立于自然失败。被信号终止的进程
+            // 退出码是 None/-1，绝不能写成 "Exit code: -1" 误导用户。
+            let message = "Command cancelled by user.".to_string();
+            {
+                let mut map = state.terminal.agents.write().await;
+                if let Some(term) = map.get_mut(&agent_id) {
+                    term.append_line(&message, OutputType::System);
+                    term.set_status(AgentStatus::Stopped);
+                }
+            }
+            state
+                .command_store
+                .set_failed(
+                    &command_id,
+                    message.clone(),
+                    Some("cancelled".to_string()),
+                    Some(elapsed),
+                )
+                .await;
+            append_to_conversation(
+                state,
+                &conversation_id,
+                "error",
+                &message,
+                None,
+                Some(&command_id),
+            )
+            .await;
+            state
+                .conversations
+                .set_latest_command(&conversation_id, None);
+            // 清指针 + 广播：前端立即解除 busy（与 fail_command 同纪律）。
+            emit(
+                state,
+                "conversations-changed",
+                serde_json::json!({ "id": conversation_id }),
+            );
         }
         None if exit_code == Some(0) => {
             let response_text = if stdout_text.trim().is_empty() {

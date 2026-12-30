@@ -256,6 +256,7 @@ mod tests {
             workdir_prefs: Arc::new(WorkdirPrefs::with_path(dir.join("workdirs.json"))),
             app_events: None,
             exec_lock: Arc::new(tokio::sync::Mutex::new(())),
+            headless_procs: crate::services::proc_control::HeadlessProcRegistry::new(),
         };
         ServiceHandles {
             state,

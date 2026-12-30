@@ -478,6 +478,40 @@ async fn cancel_opencode_interactive(
     core.interactive.cancel(&session_id).map_err(|e| registry_err(&e))
 }
 
+/// 取消一条 headless 命令（P1-03）：真实终止其进程树。
+///
+/// 与 HTTP `POST /api/message/{id}/cancel` 共用 `cancel_command_flow` 同一条逻辑：
+/// - `cancelling` —— 终止已发起（前端保持"正在停止"，终态由执行链写入）；
+/// - `cancelled` —— 排队期取消，终态已直接写入；
+/// - `already_finished` —— 命令已终态，无可终止的进程（前端提示后直接恢复 UI）。
+#[tauri::command]
+async fn cancel_headless_command(
+    core: tauri::State<'_, DesktopCore>,
+    command_id: String,
+) -> Result<serde_json::Value, String> {
+    let id = command_id.trim().to_string();
+    if id.is_empty() {
+        return Err("commandId is empty".into());
+    }
+    Ok(match services::http_server::cancel_command_flow(&core.state, &id).await {
+        services::http_server::CancelFlow::Cancelling => {
+            serde_json::json!({ "success": true, "status": "cancelling", "commandId": id })
+        }
+        services::http_server::CancelFlow::Cancelled => {
+            serde_json::json!({ "success": true, "status": "cancelled", "commandId": id })
+        }
+        services::http_server::CancelFlow::AlreadyFinished(current) => serde_json::json!({
+            "success": false,
+            "status": current,
+            "commandId": id,
+            "error": "command already finished",
+        }),
+        services::http_server::CancelFlow::Unknown => {
+            return Err("unknown commandId".into());
+        }
+    })
+}
+
 #[tauri::command]
 async fn get_interactive_session_status(
     core: tauri::State<'_, DesktopCore>,
@@ -1564,6 +1598,7 @@ pub fn run() {
                 workdir_prefs: workdir_prefs.clone(),
                 app_events: Some(event_sink),
                 exec_lock: Arc::new(tokio::sync::Mutex::new(())),
+                headless_procs: services::proc_control::HeadlessProcRegistry::new(),
             };
 
             let core = DesktopCore {
@@ -1824,6 +1859,7 @@ pub fn run() {
             write_opencode_input,
             resize_opencode_terminal,
             cancel_opencode_interactive,
+            cancel_headless_command,
             get_interactive_session_status,
             get_active_interactive_session,
             get_agent_models,
@@ -1905,7 +1941,14 @@ pub async fn shutdown_services_async(app: &tauri::AppHandle) {
     // 退出前取消所有交互式 PTY 会话（阻塞终止在 blocking 池，避免阻塞 async runtime）。
     let registry = Arc::clone(&core.interactive);
     let _ = tokio::task::spawn_blocking(move || registry.cancel_all()).await;
-    services::lifecycle::stop_services(&services::lifecycle::ServiceHandles::from_core(&core)).await;
+    // ★ P1-03：退出前同步终止 headless 命令的进程树（不留孤儿进程）。
+    // 必须同步：升级线程随进程死亡，异步布置的 SIGKILL 可能永远没机会执行。
+    {
+        let procs = core.state.headless_procs.clone();
+        let _ = tokio::task::spawn_blocking(move || procs.cancel_all_sync()).await;
+    }
+    services::lifecycle::stop_services(&services::lifecycle::ServiceHandles::from_core(&core))
+        .await;
 }
 
 /// 启动 / 恢复后台服务（HTTP + mDNS），并同步托盘与前端状态。

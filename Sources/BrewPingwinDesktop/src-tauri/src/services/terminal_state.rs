@@ -44,6 +44,16 @@ pub struct AgentTerminalState {
     next_id: usize,
 }
 
+/// 终端回显的行数上界（滚动缓冲）：长会话的输出行只增不减会把内存打爆，
+/// 且每 2s 轮询 / 每次事件都全量序列化给 webview —— 必须有界。
+const MAX_OUTPUT_LINES: usize = 2000;
+
+/// 单行字节上界：一段没有换行的巨量输出（如 base64）不允许整行进内存/前端。
+const LINE_MAX_BYTES: usize = 64 * 1024;
+
+/// 命令执行器的行缓冲引用此上界（无换行巨量输出强制切行）。
+pub const TERMINAL_LINE_MAX_BYTES: usize = LINE_MAX_BYTES;
+
 impl AgentTerminalState {
     pub fn new(agent_id: String, agent_name: String) -> Self {
         Self {
@@ -58,11 +68,26 @@ impl AgentTerminalState {
     pub fn append_line(&mut self, text: &str, line_type: OutputType) {
         let id = self.next_id;
         self.next_id += 1;
+        // 单行截断（按字符边界），超长行尾部以省略标记收尾。
+        let mut text = text.to_string();
+        if text.len() > LINE_MAX_BYTES {
+            let mut idx = LINE_MAX_BYTES;
+            while idx > 0 && !text.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            text.truncate(idx);
+            text.push_str("…[line truncated]");
+        }
         self.output_lines.push(OutputLine {
             id,
-            text: text.to_string(),
+            text,
             line_type,
         });
+        // 滚动缓冲：超过上限丢弃最旧行（id 单调不减，前端整体替换语义不受影响）。
+        if self.output_lines.len() > MAX_OUTPUT_LINES {
+            let excess = self.output_lines.len() - MAX_OUTPUT_LINES;
+            self.output_lines.drain(..excess);
+        }
     }
 
     pub fn set_status(&mut self, status: AgentStatus) {
@@ -193,6 +218,35 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["opencode"].output_lines.len(), 1, "重复初始化不得清空输出");
         assert!(matches!(map["opencode"].status, AgentStatus::Running));
+    }
+
+    // TC-TS-08  ★ 滚动缓冲：超过 2000 行丢弃最旧行，id 单调不减
+    #[test]
+    fn output_lines_are_bounded_with_stable_ids() {
+        let mut s = AgentTerminalState::new("x".into(), "X".into());
+        for i in 0..2500 {
+            s.append_line(&format!("line-{i}"), OutputType::Normal);
+        }
+        assert_eq!(s.output_lines.len(), 2000, "行数必须有上界");
+        assert_eq!(s.output_lines[0].text, "line-500", "最旧的 500 行应被丢弃");
+        assert_eq!(s.output_lines[1999].text, "line-2499", "最新行保留");
+        assert_eq!(
+            s.output_lines[1999].id, 2499,
+            "id 保持全局单调，不受丢弃影响"
+        );
+    }
+
+    // TC-TS-09  ★ 单行截断：超长行按字符边界截断并带标记
+    #[test]
+    fn oversized_lines_are_truncated_on_char_boundary() {
+        let mut s = AgentTerminalState::new("x".into(), "X".into());
+        let long = "中".repeat(50_000); // 150KB，超过 64KiB 上界且是多字节字符
+        s.append_line(&long, OutputType::Normal);
+        let line = &s.output_lines[0];
+        assert!(line.text.len() <= 64 * 1024 + "…[line truncated]".len());
+        assert!(line.text.ends_with("…[line truncated]"));
+        // 截断点必须是合法 UTF-8（truncate 按字符边界回退后仍可整体解码）
+        assert!(std::str::from_utf8(line.text.as_bytes()).is_ok());
     }
 
     // TC-TS-07  序列化契约：camelCase 键名 + 小写枚举，且内部字段不泄漏

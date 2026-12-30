@@ -34,6 +34,7 @@ import {
   regeneratePairingCode,
   getApprovalMode,
   sendCommand,
+  cancelCommand,
   clearTerminal,
   getAgentModels,
   getAgentWorkdir,
@@ -600,6 +601,21 @@ export default function App() {
       await refreshTerminal();
     });
 
+  /// 停止当前对话的 headless 命令（P1-03：真实进程树终止）。
+  /// 只有当存在可取消的调度指针时才挂 onStop；取消终态由后端写入，
+  /// busy 随 conversations-changed 事件解除，前端不做乐观状态。
+  const handleStopCommand = () => {
+    const commandId = activeConv?.latestCommandId;
+    if (!commandId) return;
+    void runQuietly(async () => {
+      try {
+        await cancelCommand(commandId);
+      } catch {
+        // 未知命令 / 已终态：轮询兜底（5s 定时器）会把 busy 状态修正。
+      }
+    });
+  };
+
   /// 切换 Agent。
   /// Agent 是**对话级**绑定（创建时固化）：在已有对话里切到别的 Agent 会
   /// 进入草稿态（下一条消息以新 Agent 开新对话），旧对话原样保留、可随时
@@ -1165,6 +1181,7 @@ export default function App() {
                 setDrafts((prev) => ({ ...prev, [activeConvId ?? DRAFT_KEY]: text }))
               }
               onSend={handleSend}
+              onStop={activeConv?.latestCommandId ? handleStopCommand : undefined}
               composerTopBar={
                 <WorkdirPicker
                   workdir={effectiveWorkdir}
