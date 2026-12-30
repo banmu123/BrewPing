@@ -81,9 +81,12 @@ jobs:
   windows:
     name: Windows desktop · Rust tests + typecheck
     runs-on: windows-latest
-    # 首次 Windows runner 没有 cargo 缓存：cargo test 编译 tauri 全家桶 + 本项目的
-    # 测试二进制会超过 60min，上一轮 CI 正好在 Rust tests 步骤被超时取消。
-    timeout-minutes: 120
+    # Windows runner 冷编译水位（两次实测）：
+    #   run #183（timeout 60min）：Rust tests 59.3min 被砍；
+    #   run #201（timeout 120min）：Rust tests ~103min 再次被砍（cancel）。
+    # 冷编译 + release 构建 + NSIS/MSI 的总和超过 120min —— 放宽到 180，
+    # 并用 rust-cache 消除冷编译根因（命中缓存后 Rust tests 预期 <25min）。
+    timeout-minutes: 180
     env:
       # 测试构建隔离：不碰 runner 用户的 ~/.brewping（正式数据目录）与默认 8787。
       # 仅使用 job 级可用的 github 上下文（runner 上下文在这里不可用）。
@@ -93,6 +96,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Cache cargo build artifacts
+        # 🚨 Windows runner 每次全量冷编译 tauri 全家桶 dev-deps（>60min）是
+        # 上两轮 CI 被超时砍掉的根因。key 含 Cargo.lock 与 rustc 版本，
+        # 依赖不变时直接命中缓存。
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Sources/BrewPingwinDesktop/src-tauri
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
