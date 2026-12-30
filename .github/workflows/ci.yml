@@ -11,6 +11,8 @@ on:
       - feature/tauri-macos-product-readiness-20261213
       # Phase 6A.1：PATH 跨平台修复分支（Windows PATH 语义必须真跑 Windows job）
       - fix/runtime-path-cross-platform-20261213
+      # 桌面端阻断 Bug 修复分支（headless 真实取消等；Windows 取消语义必须真跑 Windows job）
+      - fix/tauri-desktop-blockers-20261229
   pull_request:
     branches: [main]
   workflow_dispatch:
