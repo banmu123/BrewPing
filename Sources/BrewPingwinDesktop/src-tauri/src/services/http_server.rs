@@ -1178,34 +1178,44 @@ async fn handle_get_message(
     }
 }
 
-/// 取消流程的三种处置（HTTP 与桌面 Tauri 命令共用同一条逻辑）。
+/// 取消流程的处置（HTTP 与桌面 Tauri 命令共用同一条逻辑）。
 pub enum CancelFlow {
-    /// 已发起终止：进程树信号已发 / 启动窗口标记已落。前端保持「正在停止」，
-    /// 终态由执行链写入（转录留痕 + latestCommandId 清空 + busy 解除）。
+    /// 已发起终止：终止信号已成功送达（Unix TERM 已发；Windows taskkill 已
+    /// 成功）。前端保持「正在停止」，终态由执行链写入。
     Cancelling,
     /// 排队期取消：命令尚未 spawn，终态已直接写入（`failed` / reason=cancelled）。
     Cancelled,
-    /// 命令已是终态（completed / failed），无可终止的进程。携带当前状态。
+    /// 命令已结束（completed / failed）——自然完成已确立，无可终止进程。
     AlreadyFinished(String),
+    /// 终止失败（权限不足 / taskkill 启动失败 / 其他）——命令仍在运行，
+    /// 绝不伪装成取消成功，允许重试。
+    CancelFailed(String),
     /// 未知 commandId。
     Unknown,
 }
 
-/// 取消一条命令（P1-03 共享实现）。
+/// 取消一条命令（P1-03 / P1-03.1 共享实现）。
 ///
 /// 分支：
-/// 1. **运行中** → 注册表 kill（Unix 进程组 TERM→KILL；Windows taskkill /T /F）；
+/// 1. **运行中** → 注册表在条目锁内判定 + 发初始信号（线性化，无陈旧 PID）；
+///    - `Cancelling` → 终止已发起；
+///    - `AlreadyExited` → 进程已退出（自然完成已确立）→ 等终态落库后 409，
+///      绝不报告为成功取消；
+///    - `Failed(reason)` → 终止失败 → 500，不伪装成功；
 /// 2. **排队中**（尚未 spawn）→ 标记 + 直接写 cancelled 终态；
-///    执行器拿锁后看到标记会跳过执行，绝不覆盖终态；
 /// 3. **working 但未注册**（spawn 与注册之间的启动窗口）→ 标记 +
-///    有界重试：闭包「先注册后查标记」的设计保证标记一定会被兑现。
+///    有界重试；闭包「先注册后查标记」保证标记一定会被兑现。
 pub async fn cancel_command_flow(state: &AppState, command_id: &str) -> CancelFlow {
+    use crate::services::proc_control::CancelOutcome;
     match state.headless_procs.cancel(command_id) {
-        crate::services::proc_control::CancelOutcome::Cancelling => return CancelFlow::Cancelling,
-        crate::services::proc_control::CancelOutcome::AlreadyCancelling => {
+        CancelOutcome::Cancelling | CancelOutcome::AlreadyCancelling => {
             return CancelFlow::Cancelling;
         }
-        crate::services::proc_control::CancelOutcome::NotRunning => {}
+        CancelOutcome::AlreadyExited => {
+            return wait_terminal_flow(state, command_id).await;
+        }
+        CancelOutcome::Failed(e) => return CancelFlow::CancelFailed(e.describe()),
+        CancelOutcome::NotRunning => {}
     }
 
     let status = state.command_store.status_of(command_id).await;
@@ -1217,26 +1227,52 @@ pub async fn cancel_command_flow(state: &AppState, command_id: &str) -> CancelFl
         }
         Some("working") => {
             // 启动窗口竞态：spawn 成功与注册之间取消会扑空。闭包先注册后查标记，
-            // 所以标记必然兑现；这里做有界重试，窗口已过且注册成功则走真实 kill。
+            // 所以标记必然兑现；这里做有界重试，窗口已过且注册成功则走真实终止。
             state.headless_procs.mark_cancelled_before_start(command_id);
-            for _ in 0..3 {
+            for _ in 0..5 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 match state.headless_procs.cancel(command_id) {
-                    crate::services::proc_control::CancelOutcome::Cancelling
-                    | crate::services::proc_control::CancelOutcome::AlreadyCancelling => {
+                    CancelOutcome::Cancelling | CancelOutcome::AlreadyCancelling => {
                         return CancelFlow::Cancelling;
                     }
-                    crate::services::proc_control::CancelOutcome::NotRunning => {}
+                    CancelOutcome::AlreadyExited => {
+                        return wait_terminal_flow(state, command_id).await;
+                    }
+                    CancelOutcome::Failed(e) => {
+                        return CancelFlow::CancelFailed(e.describe());
+                    }
+                    CancelOutcome::NotRunning => {}
                 }
                 // 命令已离开 working（自然完成 / spawn 失败）→ 不再等。
                 if state.command_store.status_of(command_id).await.as_deref() != Some("working") {
                     break;
                 }
             }
+            // 仍未注册（spawn 仍在进行或将失败）：标记已在，闭包注册后会自己
+            // 兑现取消 —— 如实回答「正在取消」。
             CancelFlow::Cancelling
         }
         Some(terminal) => CancelFlow::AlreadyFinished(terminal.to_string()),
         None => CancelFlow::Unknown,
+    }
+}
+
+/// 进程已退出但终态尚未落库（毫秒级窗口）：有界等待终态写库后按「已结束」
+/// 回答 —— 既不改写终态，也不把它报告成「取消成功」。
+async fn wait_terminal_flow(state: &AppState, command_id: &str) -> CancelFlow {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match state.command_store.status_of(command_id).await {
+            Some(st) if st != "working" && st != "queued" && st != "sent" => {
+                return CancelFlow::AlreadyFinished(st);
+            }
+            None => return CancelFlow::Unknown,
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return CancelFlow::AlreadyFinished("working".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -1289,10 +1325,13 @@ async fn write_cancelled_state(state: &AppState, command_id: &str) {
 /// POST /api/message/{id}/cancel —— 终止一条 headless 命令（真实进程树终止）。
 ///
 /// 响应：
-/// - 200 `{"success": true, "status": "cancelling"}` —— 终止已发起；
+/// - 200 `{"success": true, "status": "cancelling"}` —— 终止已成功发起；
 /// - 200 `{"success": true, "status": "cancelled"}` —— 排队期取消，终态已写入；
 /// - 409 `{"success": false, "status": <当前态>, "error": "command already finished"}`
-/// - 404 `{"success": false, "error": "unknown commandId"}`
+///   —— 自然完成已确立 / 已是终态（不报告为成功取消）；
+/// - 500 `{"success": false, "status": "failed", "error": "..."}` —— 终止失败
+///   （权限不足 / taskkill 启动失败等），命令仍在运行，可重试；
+/// - 404 `{"success": false, "error": "unknown commandId"}`。
 async fn handle_cancel_message(
     Path(id): Path<String>,
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -1323,6 +1362,15 @@ async fn handle_cancel_message(
                 "status": current,
                 "commandId": id,
                 "error": "command already finished",
+            }),
+        ),
+        CancelFlow::CancelFailed(reason) => json_response(
+            500,
+            serde_json::json!({
+                "success": false,
+                "status": "failed",
+                "commandId": id,
+                "error": reason,
             }),
         ),
         CancelFlow::Unknown => json_response(
@@ -1849,8 +1897,11 @@ mod tests {
     }
 
     // TC-HS-W04  Windows：对端进入 TIME_WAIT 时，有限重试后恢复原端口
+    // 🚨 必须 multi_thread：测试体用同步 TcpStream::connect/read_to_end，而服务端
+    // 任务跑在同一 tokio runtime 上 —— 单线程 runtime 会被同步 IO 阻塞导致
+    // 服务端永不被调度 → 死锁（run #201/#202 该测试挂起 3 小时直到 job 超时）。
     #[cfg(windows)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn windows_timewait_recovery_prefers_original_port() {
         let port = next_port();
         let (initial, handle) = start_server(test_state(), port, None)
@@ -2681,6 +2732,301 @@ mod tests {
         let (code, v) = post(srv.port, &format!("/api/message/{cmd}/cancel"), "");
         assert_eq!(code, 409, "已完成的命令不可取消: {v}");
         assert_eq!(v["status"], "completed");
+        let _ = std::fs::remove_file(&bat);
+    }
+
+    /// 测试助手：把 opencode 的 executable 指向桩脚本。
+    async fn set_opencode_executable(srv: &TestServer, path: &std::path::Path) {
+        srv.state.agents.write().await[0] = crate::services::agent_discovery::AgentEntry {
+            id: "opencode".to_string(),
+            name: "OpenCode".to_string(),
+            installed: true,
+            active: true,
+            executable: Some(path.to_string_lossy().to_string()),
+            version: Some("1.0.0".into()),
+            runtime_available: None,
+            diagnostic: None,
+        };
+    }
+
+    // TC-HT-CXL4  ★ 竞争：cancel 落在 spawn 与 register 之间（确定性屏障，
+    //             不靠线程调度运气）。路径：working 但未注册 → 标记 + 有界重试 →
+    //             闭包注册后取走标记走同一套锁内终止 → 终态 failed/cancelled。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_during_spawn_register_window_is_honoured() {
+        use crate::services::command_runner::test_hooks::{self, HookPoint};
+        use std::sync::mpsc;
+
+        let srv = spawn_server().await;
+        let bat = write_stub(
+            "cxl4-slow",
+            "echo STARTED\nsleep 30\n",
+            "@echo STARTED\r\n@ping -n 31 127.0.0.1 >nul\r\n",
+        );
+        set_opencode_executable(&srv, &bat).await;
+        post(srv.port, "/api/session/start", "");
+
+        let command_id = format!("cmd_win{}", uuid::Uuid::new_v4().simple());
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        // mpsc 的 Sender/Receiver 不是 Sync → 各自包一层 Mutex 才能作为
+        // Fn + Send + Sync 钩子闭包的状态。
+        let entered_tx = std::sync::Arc::new(std::sync::Mutex::new(entered_tx));
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        test_hooks::set(&command_id, HookPoint::BeforeRegister, move || {
+            let _ = entered_tx.lock().unwrap().send(());
+            // 有界等待放行：即便断言失败 panic，也最多阻塞 10s 自解，
+            // 不会把测试 runtime 收尾卡死。
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+        });
+
+        let (code, v) = post(
+            srv.port,
+            "/api/message",
+            &format!(r#"{{"text":"window job","commandId":"{command_id}"}}"#),
+        );
+        assert_eq!(code, 200, "带幂等键提交应成功: {v}");
+
+        // 等执行闭包到达屏障：spawn 已完成，register 尚未发生。
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .unwrap();
+        assert!(entered.is_ok(), "执行闭包应到达 BeforeRegister 屏障");
+        assert_eq!(
+            srv.state.headless_procs.running_count(),
+            0,
+            "屏障期内尚未注册（真实地处于启动窗口）"
+        );
+
+        // 窗口内取消：working 但未注册 → 标记 + 有界重试。
+        let (code, v) = post(srv.port, &format!("/api/message/{command_id}/cancel"), "");
+        assert_eq!(code, 200, "窗口内取消应被接受: {v}");
+        assert_eq!(v["status"], "cancelling");
+
+        // 放行：闭包注册 → 取走标记 → 锁内终止。
+        let _ = release_tx.send(());
+        test_hooks::clear(&command_id);
+
+        let mut final_status = String::new();
+        for _ in 0..100 {
+            let (_, v) = get(srv.port, &format!("/api/message/{command_id}"));
+            final_status = v["status"].as_str().unwrap_or("").to_string();
+            if final_status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (_, v) = get(srv.port, &format!("/api/message/{command_id}"));
+        assert_eq!(final_status, "failed", "窗口取消必须兑现为 failed: {v}");
+        assert_eq!(v["failureReason"], "cancelled");
+        assert_eq!(srv.state.headless_procs.running_count(), 0);
+        let _ = std::fs::remove_file(&bat);
+    }
+
+    // TC-HT-CXL5  重复取消：第一次 200 cancelling；第二次要么幂等 200（仍在
+    //             取消中）要么 409（已结束）——绝不 5xx / 绝不覆盖终态。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn double_cancel_is_idempotent_or_already_finished() {
+        let srv = spawn_server().await;
+        let bat = write_stub(
+            "cxl5-slow",
+            "echo GO\nsleep 30\n",
+            "@echo GO\r\n@ping -n 31 127.0.0.1 >nul\r\n",
+        );
+        set_opencode_executable(&srv, &bat).await;
+        post(srv.port, "/api/session/start", "");
+        let (_, v) = post(srv.port, "/api/message", r#"{"text":"double cancel"}"#);
+        let cmd = v["commandId"].as_str().unwrap().to_string();
+        let mut running = false;
+        for _ in 0..50 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            if v["status"] == "working" && srv.state.headless_procs.running_count() == 1 {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(running, "命令应进入运行并注册");
+
+        let (code1, v1) = post(srv.port, &format!("/api/message/{cmd}/cancel"), "");
+        assert_eq!(code1, 200);
+        assert_eq!(v1["status"], "cancelling");
+        let (code2, v2) = post(srv.port, &format!("/api/message/{cmd}/cancel"), "");
+        assert!(
+            (code2 == 200 && v2["status"] == "cancelling") || code2 == 409,
+            "重复取消必须幂等或已结束（不得 5xx）: {code2} {v2}"
+        );
+
+        let mut final_status = String::new();
+        for _ in 0..100 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            final_status = v["status"].as_str().unwrap_or("").to_string();
+            if final_status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(final_status, "failed");
+        let _ = std::fs::remove_file(&bat);
+    }
+
+    // TC-HT-CXL6  ★ 应用退出路径：cancel_all_sync 同步终止运行中命令树，
+    //             执行链随后把终态写为 failed/cancelled、清空注册表。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn app_exit_cancel_all_sync_stops_running_headless_command() {
+        let srv = spawn_server().await;
+        let bat = write_stub(
+            "cxl6-slow",
+            "echo GO\nsleep 30\n",
+            "@echo GO\r\n@ping -n 31 127.0.0.1 >nul\r\n",
+        );
+        set_opencode_executable(&srv, &bat).await;
+        post(srv.port, "/api/session/start", "");
+        let (_, v) = post(srv.port, "/api/message", r#"{"text":"exit job"}"#);
+        let cmd = v["commandId"].as_str().unwrap().to_string();
+        let mut running = false;
+        for _ in 0..50 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            if v["status"] == "working" && srv.state.headless_procs.running_count() == 1 {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(running, "命令应进入运行并注册");
+
+        // 与 shutdown_services_async 同一入口（spawn_blocking 内同步调用）。
+        let procs = srv.state.headless_procs.clone();
+        let exited = tokio::task::spawn_blocking(move || procs.cancel_all_sync())
+            .await
+            .unwrap();
+        assert_eq!(exited.len(), 1, "应处理唯一运行中的命令: {exited:?}");
+        assert!(exited[0].1, "退出路径必须确认进程已退出: {exited:?}");
+
+        let mut final_status = String::new();
+        let mut reason = String::new();
+        for _ in 0..100 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            final_status = v["status"].as_str().unwrap_or("").to_string();
+            reason = v["failureReason"].as_str().unwrap_or("").to_string();
+            if final_status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(final_status, "failed");
+        assert_eq!(reason, "cancelled");
+        assert_eq!(srv.state.headless_procs.running_count(), 0);
+        let _ = std::fs::remove_file(&bat);
+    }
+
+    // TC-HT-CXL7  ★ 高输出量端到端：stdout+stderr 各 2100 行 → 终端滚动缓冲
+    //             ≤2000 行、转录完整完成（末行正确）。有界背压下的正常收尾。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn high_volume_output_bounds_terminal_and_completes() {
+        let srv = spawn_server().await;
+        let bat = write_stub(
+            "cxl7-flood",
+            "i=1\nwhile [ \"$i\" -le 2100 ]; do echo \"o-$i\"; echo \"e-$i\" >&2; i=$((i+1)); done\n",
+            "@echo off\r\nfor /L %%i in (1,1,2100) do (\r\necho o-%%i\r\necho e-%%i 1>&2\r\n)\r\n",
+        );
+        set_opencode_executable(&srv, &bat).await;
+        post(srv.port, "/api/session/start", "");
+        let (code, v) = post(srv.port, "/api/message", r#"{"text":"flood job"}"#);
+        assert_eq!(code, 200);
+        let cmd = v["commandId"].as_str().unwrap().to_string();
+
+        let mut final_status = String::new();
+        let mut body = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            final_status = v["status"].as_str().unwrap_or("").to_string();
+            body = v;
+            if final_status == "completed" || final_status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            final_status, "completed",
+            "高输出量命令必须正常完成: {body}"
+        );
+        let response = body["response"].as_str().unwrap_or("");
+        assert!(response.contains("o-2100"), "转录响应应包含最后一行输出");
+
+        // 终端滚动缓冲 ≤ 2000 行，且保留的是最新行（末行 = o-2100）。
+        {
+            let map = srv.state.terminal.agents.read().await;
+            let term = map.get("opencode").expect("terminal entry");
+            assert!(
+                term.output_lines.len() <= 2000,
+                "终端滚动缓冲必须 ≤ 2000 行，实际 {}",
+                term.output_lines.len()
+            );
+            let last = term.output_lines.last().expect("at least one line");
+            assert_eq!(last.text, "o-2100", "末行应为最新输出");
+        }
+        let _ = std::fs::remove_file(&bat);
+    }
+
+    // TC-HT-CXL8  ★ 超过 4 MiB 的巨量**无换行**输出（Unix）：累积在 4 MiB 停止增长
+    //             并带截断标记；单行被截断到 64 KiB；终端行数有界。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn huge_newline_free_output_is_capped() {
+        let srv = spawn_server().await;
+        let bat = write_stub(
+            "cxl8-huge",
+            "head -c 5242880 /dev/zero | tr '\\0' a\n",
+            "@echo skipped\r\n",
+        );
+        set_opencode_executable(&srv, &bat).await;
+        post(srv.port, "/api/session/start", "");
+        let (_, v) = post(srv.port, "/api/message", r#"{"text":"huge job"}"#);
+        let cmd = v["commandId"].as_str().unwrap().to_string();
+
+        let mut final_status = String::new();
+        let mut body = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (_, v) = get(srv.port, &format!("/api/message/{cmd}"));
+            final_status = v["status"].as_str().unwrap_or("").to_string();
+            body = v;
+            if final_status == "completed" || final_status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(final_status, "completed", "巨量输出命令应完成: {body}");
+        let response = body["response"].as_str().unwrap_or("");
+        assert!(
+            response.ends_with("[output truncated: exceeded 4 MiB]"),
+            "响应末尾必须带截断标记（实际尾部: {:?}）",
+            &response[response.len().saturating_sub(64)..]
+        );
+        assert!(
+            response.len() <= 4 * 1024 * 1024 + 64,
+            "累积必须在 4 MiB 上界停止增长，实际 {}",
+            response.len()
+        );
+        {
+            let map = srv.state.terminal.agents.read().await;
+            let term = map.get("opencode").expect("terminal entry");
+            assert!(term.output_lines.len() <= 2000);
+            let limit = crate::services::terminal_state::TERMINAL_LINE_MAX_BYTES
+                + "…[line truncated]".len();
+            for line in &term.output_lines {
+                assert!(
+                    line.text.len() <= limit,
+                    "单行必须被截断到 64 KiB 上界，实际 {}",
+                    line.text.len()
+                );
+            }
+        }
         let _ = std::fs::remove_file(&bat);
     }
 

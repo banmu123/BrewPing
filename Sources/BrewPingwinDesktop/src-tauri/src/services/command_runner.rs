@@ -85,14 +85,18 @@ pub enum ProcEvent {
     SpawnFailed(String),
 }
 
-/// 把一个子进程管道读到底，逐块投递（在阻塞线程里跑，绝不做 await）。
+/// 把一个子进程管道读到底，逐块投递（在**阻塞线程**里跑，绝不在 async 上下文调用）。
 ///
 /// UTF-8 边界安全：`read` 的块边界可能把多字节字符（中文 emoji 等）切成两半，
 /// 直接 `from_utf8_lossy` 会在切点产出 U+FFFD 乱码。这里只投递**完整**的
 /// UTF-8 前缀，不完整的尾字节留到下一块；真正的非法字节序列按 lossy 放行。
+///
+/// ★ P1-03.1：发送走**有界**通道的 `blocking_send`（背压）——队列满时本线程
+/// 阻塞（反压到子进程管道），绝不无界增长；接收端已关闭时 `blocking_send`
+/// 返回 Err → 本函数立即退出（消费者退出不会让生产线程永久阻塞）。
 pub fn pump_pipe<R: std::io::Read>(
     mut pipe: R,
-    tx: tokio::sync::mpsc::UnboundedSender<ProcEvent>,
+    tx: tokio::sync::mpsc::Sender<ProcEvent>,
     wrap: fn(String) -> ProcEvent,
 ) {
     let mut buf = [0u8; 4096];
@@ -105,7 +109,8 @@ pub fn pump_pipe<R: std::io::Read>(
         if text.is_empty() {
             return true;
         }
-        tx.send(wrap(text)).is_ok()
+        // blocking_send 是同步阻塞发送（队列满则等）；接收端 drop → Err → 退出。
+        tx.blocking_send(wrap(text)).is_ok()
     };
     loop {
         match pipe.read(&mut buf) {
@@ -230,6 +235,11 @@ async fn fail_command(
 /// 超限后停止累积，末帧与最终转录带截断标记；终端逐行回显不受影响。
 const MAX_STREAM_ACCUM_BYTES: usize = 4 * 1024 * 1024;
 
+/// ProcEvent 通道容量（事件**条数**，有界背压）。每条事件来自一次 ≤4 KiB 的
+/// 管道读块（+最多 3 字节待补的 UTF-8 尾），因此队列存储上界
+/// ≈ 256 × ~4 KiB ≈ 1 MiB —— 与 CLI 输出总量无关，队列满时读线程阻塞。
+pub const PROC_EVENT_CHANNEL_CAPACITY: usize = 256;
+
 /// 把字符串截断到 `max` 字节以内（按字符边界回退），返回是否发生了截断。
 fn cap_accum(s: &mut String, max: usize) -> bool {
     if s.len() <= max {
@@ -241,6 +251,36 @@ fn cap_accum(s: &mut String, max: usize) -> bool {
     }
     s.truncate(idx);
     true
+}
+
+/// 累积到有界缓冲：超限时按字符边界截断并置 `truncated`（一次性；
+/// 之后的新数据块不再追加 —— 内存上界 = MAX_STREAM_ACCUM_BYTES）。
+fn accumulate_capped(acc: &mut String, truncated: &mut bool, chunk: &str) {
+    if *truncated {
+        return;
+    }
+    acc.push_str(chunk);
+    if cap_accum(acc, MAX_STREAM_ACCUM_BYTES) {
+        *truncated = true;
+    }
+}
+
+/// 把新到的输出块并入行缓冲，返回已凑齐的完整行（去尾部空白、过滤空行）。
+///
+/// 单行无界保护：CLI 输出一段没有换行的巨量数据时，行缓冲也必须**有上界** ——
+/// 超限即强制切行，使它进入（有界的）终端行管线（每行最终还会被 64 KiB 截断）。
+fn take_complete_lines(line_buf: &mut String, chunk: &str) -> Vec<String> {
+    line_buf.push_str(chunk);
+    if line_buf.len() > crate::services::terminal_state::TERMINAL_LINE_MAX_BYTES {
+        line_buf.push('\n');
+    }
+    let mut lines: Vec<String> = line_buf.split('\n').map(|s| s.to_string()).collect();
+    *line_buf = lines.pop().unwrap_or_default();
+    lines
+        .into_iter()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// 执行一条已入队的命令：预检 → spawn → 转录写入 → 状态写回。
@@ -378,13 +418,14 @@ pub async fn execute_agent_command(
     // ── Spawn（headless 一次性执行；stdout / stderr 边读边推增量）───────────
     //
     // 以前用 `Command::output()`：阻塞到进程退出才拿到第一个字节，前端只能
-    // "一次性整段出现"。改成 spawn + 分块读 + mpsc 投递，才有真正的流式。
+    // "一次性整段出现"。改成 spawn + 分块读 + 有界 mpsc 投递，才有真正的流式
+    // 且队列有上界（P1-03.1：不再用 unbounded_channel）。
     let args = headless_args(&agent_id, &text, model_arg.as_deref());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProcEvent>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
     let tx_blocking = tx.clone();
     let exec_clone = executable.clone();
     let workdir_clone = workdir.clone();
-    // 取消注册表句柄 + 命令 ID：注册/终止都在阻塞闭包内同步完成。
+    // 取消注册表句柄 + 命令 ID：注册/回收/升级都在阻塞闭包内同步完成。
     let procs = state.headless_procs.clone();
     let proc_command_id = command_id.clone();
 
@@ -416,46 +457,76 @@ pub async fn execute_agent_command(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx_blocking.send(ProcEvent::SpawnFailed(format!(
+                let _ = tx_blocking.blocking_send(ProcEvent::SpawnFailed(format!(
                     "Failed to start process: {e}"
                 )));
                 return;
             }
         };
 
+        // 测试专用确定性屏障：spawn 与 register 之间（"启动窗口取消"竞态用）。
+        #[cfg(test)]
+        crate::services::command_runner::test_hooks::invoke(
+            &proc_command_id,
+            crate::services::command_runner::test_hooks::HookPoint::BeforeRegister,
+        );
+
         // ★ P1-03：spawn 成功即注册（阻塞闭包内同步完成，无异步窗口）。
         // 先注册、后查排队取消标记：取消请求若落在 spawn 与注册之间，
-        // 下面的检查会接住并立即终止刚启动的进程树。
-        procs.register(&proc_command_id, child.id());
+        // 下面的检查会接住 —— 此时本闭包持有**未回收** Child，pid 有效，
+        // 走与正常取消同一套锁内终止状态机（不会命中复用 pid）。
+        let proc_entry = procs.register(&proc_command_id, child.id());
         if procs.take_cancelled_before_start(&proc_command_id) {
-            log::info!("[Agent] command {proc_command_id} cancelled during spawn — killing now");
-            procs.mark_cancelled(&proc_command_id);
-            crate::services::proc_control::terminate_pid_now(child.id());
+            log::info!(
+                "[Agent] command {proc_command_id} cancelled during spawn — terminating now"
+            );
+            let _ = procs.cancel_entry_now(&proc_entry);
         }
 
+        // ★ P1-03.1 结构：管道读取放两条独立线程（stdout / stderr 各一），
+        // 主闭包线程腾出来跑「回收 + 取消升级」轮询（reap_until_exit 是
+        // child.try_wait 的唯一调用者，见 proc_control 模块头 I1/I2）。
+        // 双读线程共享同一**有界**事件通道：队列满时各自 blocking_send 阻塞
+        // （互不依赖：stderr 满不会阻止 stdout 线程继续读，反之亦然）；
+        // 消费者退出（通道关闭）→ blocking_send Err → 读线程退出。
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-
-        // stderr 必须与 stdout 并发读：串行读会在 stderr 管道写满（4KB）时死锁。
+        let tx_out = tx_blocking.clone();
+        let out_handle = std::thread::Builder::new()
+            .name("brewping-headless-stdout".into())
+            .spawn(move || {
+                if let Some(pipe) = stdout {
+                    pump_pipe(pipe, tx_out, ProcEvent::Out);
+                }
+            })
+            .ok();
         let tx_err = tx_blocking.clone();
-        let err_handle = std::thread::spawn(move || {
-            if let Some(pipe) = stderr {
-                pump_pipe(pipe, tx_err, ProcEvent::Err);
-            }
-        });
-        if let Some(pipe) = stdout {
-            pump_pipe(pipe, tx_blocking.clone(), ProcEvent::Out);
-        }
-        let _ = err_handle.join();
+        let err_handle = std::thread::Builder::new()
+            .name("brewping-headless-stderr".into())
+            .spawn(move || {
+                if let Some(pipe) = stderr {
+                    pump_pipe(pipe, tx_err, ProcEvent::Err);
+                }
+            })
+            .ok();
 
-        match child.wait() {
-            Ok(status) => {
-                let _ = tx_blocking.send(ProcEvent::Exited(status.code().unwrap_or(-1)));
+        // 回收 + 取消升级（唯一回收者；持条目锁线性化，见 proc_control）。
+        let wait_result = crate::services::proc_control::reap_until_exit(&mut child, &proc_entry);
+        // 先等读线程把剩余输出投递完，再发 Exited —— 保证事件顺序：
+        // 所有 Out/Err 都排在 Exited 之前（消费者据此得到完整输出后再收尾）。
+        if let Some(h) = out_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+
+        match wait_result {
+            Ok(code) => {
+                let _ = tx_blocking.blocking_send(ProcEvent::Exited(code));
             }
-            Err(e) => {
-                let _ = tx_blocking.send(ProcEvent::SpawnFailed(format!(
-                    "Failed to wait process: {e}"
-                )));
+            Err(msg) => {
+                let _ = tx_blocking.blocking_send(ProcEvent::SpawnFailed(msg));
             }
         }
     });
@@ -480,30 +551,18 @@ pub async fn execute_agent_command(
         match ev {
             ProcEvent::Out(chunk) => {
                 if !stdout_truncated {
-                    stdout_text.push_str(&chunk);
-                    if cap_accum(&mut stdout_text, MAX_STREAM_ACCUM_BYTES) {
-                        stdout_truncated = true;
+                    accumulate_capped(&mut stdout_text, &mut stdout_truncated, &chunk);
+                    if stdout_truncated {
                         log::warn!("[Agent] {agent_id} stdout 超过 {MAX_STREAM_ACCUM_BYTES} 字节，停止累积（终端回显不受影响）");
                     }
                 }
-                line_buf.push_str(&chunk);
-                // 单行无界保护：CLI 输出一段没有换行的巨量数据时，行缓冲也必须
-                // 有上界 —— 强制切行使它进入（有界的）终端行管线。
-                if line_buf.len() > crate::services::terminal_state::TERMINAL_LINE_MAX_BYTES {
-                    line_buf.push('\n');
-                }
+                // 行缓冲有界（无换行巨量输出强制切行；每行再由终端截断到 64 KiB）。
+                let complete = take_complete_lines(&mut line_buf, &chunk);
 
                 // run 阶段依据（任务 §13）：记录「最后输出时刻」，stalled 由
                 // handle_get_message 据此权威判定（客户端绝不自己猜）。
                 state.command_store.mark_output(&command_id).await;
 
-                let mut lines: Vec<String> = line_buf.split('\n').map(|s| s.to_string()).collect();
-                line_buf = lines.pop().unwrap_or_default();
-                let complete: Vec<String> = lines
-                    .into_iter()
-                    .map(|l| l.trim_end().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
                 if !complete.is_empty() {
                     let mut map = state.terminal.agents.write().await;
                     if let Some(term) = map.get_mut(&agent_id) {
@@ -524,10 +583,7 @@ pub async fn execute_agent_command(
             }
             ProcEvent::Err(chunk) => {
                 if !stderr_truncated {
-                    stderr_text.push_str(&chunk);
-                    if cap_accum(&mut stderr_text, MAX_STREAM_ACCUM_BYTES) {
-                        stderr_truncated = true;
-                    }
+                    accumulate_capped(&mut stderr_text, &mut stderr_truncated, &chunk);
                 }
             }
             ProcEvent::Exited(code) => exit_code = Some(code),
@@ -702,4 +758,389 @@ pub async fn execute_agent_command(
     }
 
     emit(state, "terminal-updated", serde_json::json!({}));
+}
+
+/// 测试专用确定性屏障（仅 `#[cfg(test)]`）：让「竞态窗口」测试可重复，
+/// 不依赖线程调度的运气。生产构建中本模块不存在。
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// 可在执行闭包里注入的屏障点。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) enum HookPoint {
+        /// spawn 成功之后、register 之前（「spawn 与 register 之间取消」竞态）。
+        BeforeRegister,
+    }
+
+    type Hook = Arc<dyn Fn() + Send + Sync + 'static>;
+    static HOOKS: OnceLock<Mutex<HashMap<(String, u8), Hook>>> = OnceLock::new();
+
+    fn key(command_id: &str, point: HookPoint) -> (String, u8) {
+        let p = match point {
+            HookPoint::BeforeRegister => 0u8,
+        };
+        (command_id.to_string(), p)
+    }
+
+    fn map() -> &'static Mutex<HashMap<(String, u8), Hook>> {
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// 为某条命令的某个屏障点安装钩子（先 unset 语义由覆盖保证）。
+    pub(crate) fn set(command_id: &str, point: HookPoint, hook: impl Fn() + Send + Sync + 'static) {
+        map()
+            .lock()
+            .expect("hooks poisoned")
+            .insert(key(command_id, point), Arc::new(hook));
+    }
+
+    /// 清除该命令的所有钩子（测试清理；防跨用例污染）。
+    pub(crate) fn clear(command_id: &str) {
+        map()
+            .lock()
+            .expect("hooks poisoned")
+            .retain(|(id, _), _| id != command_id);
+    }
+
+    /// 调用挂钩（先克隆再解锁 —— 钩子内部可阻塞等待测试线程放行，不会持有表锁）。
+    pub(crate) fn invoke(command_id: &str, point: HookPoint) {
+        let hook = {
+            map()
+                .lock()
+                .expect("hooks poisoned")
+                .get(&key(command_id, point))
+                .cloned()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// 合成洪水读取器：每次 read 产出至多 `chunk` 字节 'a'，总计 `remaining`。
+    struct FloodReader {
+        remaining: usize,
+        chunk: usize,
+    }
+
+    impl Read for FloodReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = self.remaining.min(self.chunk).min(buf.len());
+            for b in &mut buf[..n] {
+                *b = b'a';
+            }
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    /// 每次 read 至多返回 `step` 字节（用来在 UTF-8 字符中间切块）。
+    struct LimitedReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl Read for LimitedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = self.step.min(self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    // TC-CR-P1-01  ★ 有界通道：存储容量有**实际**上限（不是只截断最终字符串）。
+    //              第 N+1 条必须被拒绝/阻塞 —— 证明队列不是无界的。
+    #[test]
+    fn proc_event_channel_capacity_is_actually_bounded() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
+        assert_eq!(
+            tx.max_capacity(),
+            PROC_EVENT_CHANNEL_CAPACITY,
+            "通道容量必须等于配置上界"
+        );
+        for _ in 0..PROC_EVENT_CHANNEL_CAPACITY {
+            tx.try_send(ProcEvent::Out("x".into()))
+                .expect("队列未满前应可入队");
+        }
+        assert_eq!(tx.capacity(), 0, "满了以后剩余容量必须为 0");
+        assert!(
+            tx.try_send(ProcEvent::Out("overflow".into())).is_err(),
+            "第 N+1 条必须被拒绝（满时写线程会阻塞在 blocking_send）"
+        );
+    }
+
+    // TC-CR-P1-02  ★ stdout 洪水 + 慢消费者：队列填满后生产线程被背压停住，
+    //              已产生的字节数被容量上界约束（绝不是无界排队）。
+    #[test]
+    fn stdout_flood_backpressure_blocks_producer_within_capacity() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
+        let probe = tx.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let reader = FloodReader {
+            remaining: 64 * 1024 * 1024, // 远大于通道容量
+            chunk: 4096,
+        };
+        let pump = std::thread::spawn(move || {
+            pump_pipe(reader, tx, ProcEvent::Out);
+            let _ = done_tx.send(());
+        });
+
+        // 等队列被填满：probe.capacity()==0 意味着再有事件必须阻塞。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.capacity() != 0 {
+            assert!(Instant::now() < deadline, "生产者应在 5s 内填满有界队列");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // 队列满、消费者未取时，生产者必须仍在阻塞（不会自行结束/无界堆积）。
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "生产者不应在队列满、消费者未取时自行结束"
+        );
+        assert_eq!(probe.capacity(), 0, "队列必须保持满（背压生效）");
+
+        // 消费者退出 → 生产线程必须立刻被释放（blocking_send Err → 返回）。
+        drop(probe);
+        drop(rx);
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("消费者退出后生产线程不得永久阻塞");
+        pump.join().expect("pump thread");
+    }
+
+    // TC-CR-P1-03  ★ stdout 洪水 + 慢消费者：全部字节完整送达（不丢不重），
+    //              队列占用始终 ≤ 容量（有界 + 不丢数据）。
+    #[test]
+    fn stdout_flood_with_slow_consumer_delivers_everything() {
+        let (bytes, max_queued) = flood_with_slow_consumer("stdout");
+        assert_eq!(bytes, 2 * 1024 * 1024, "慢消费也必须完整收到全部输出");
+        assert!(
+            max_queued <= PROC_EVENT_CHANNEL_CAPACITY,
+            "队列占用不得超过容量: {max_queued}"
+        );
+        assert!(
+            max_queued >= PROC_EVENT_CHANNEL_CAPACITY / 2,
+            "慢消费者下应观察到明显排队（证明真的在走有界队列）: {max_queued}"
+        );
+    }
+
+    // TC-CR-P1-04  ★ stderr 洪水 + 慢消费者：同一有界路径（Err 包装）。
+    #[test]
+    fn stderr_flood_with_slow_consumer_delivers_everything() {
+        let (bytes, max_queued) = flood_with_slow_consumer("stderr");
+        assert_eq!(bytes, 2 * 1024 * 1024);
+        assert!(max_queued <= PROC_EVENT_CHANNEL_CAPACITY);
+    }
+
+    /// 公共：单流洪水 + 慢消费者。返回 (收到字节, 观测到的最大排队条数)。
+    fn flood_with_slow_consumer(stream: &str) -> (usize, usize) {
+        const TOTAL: usize = 2 * 1024 * 1024;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
+        let mut probe = Some(tx.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let is_err = stream == "stderr";
+        let pump = std::thread::spawn(move || {
+            let reader = FloodReader {
+                remaining: TOTAL,
+                chunk: 4096,
+            };
+            if is_err {
+                pump_pipe(reader, tx, ProcEvent::Err);
+            } else {
+                pump_pipe(reader, tx, ProcEvent::Out);
+            }
+            let _ = done_tx.send(());
+        });
+
+        let mut bytes = 0usize;
+        let mut max_queued = 0usize;
+        let mut pump_done = false;
+        loop {
+            if let Some(p) = &probe {
+                let q = PROC_EVENT_CHANNEL_CAPACITY.saturating_sub(p.capacity());
+                if q > max_queued {
+                    max_queued = q;
+                }
+            }
+            match rx.blocking_recv() {
+                Some(ev) => {
+                    match ev {
+                        ProcEvent::Out(s) | ProcEvent::Err(s) => bytes += s.len(),
+                        _ => {}
+                    }
+                    // 慢消费者：每事件睡 200µs（512 块 → 约 0.1s）
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                None => break,
+            }
+            if !pump_done && done_rx.try_recv().is_ok() {
+                pump_done = true;
+                // 生产者已结束 → 丢弃 probe，通道才能在排空后关闭。
+                probe = None;
+            }
+        }
+        pump.join().expect("pump thread");
+        (bytes, max_queued)
+    }
+
+    // TC-CR-P1-05  ★ stdout + stderr 同时高频输出（两条独立读线程共享同一有界
+    //              通道，慢消费者）——不阻塞彼此、不死锁、双方数据完整送达。
+    #[test]
+    fn stdout_and_stderr_concurrently_flood_without_deadlock() {
+        const TOTAL: usize = 1024 * 1024;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
+        let mut probe = Some(tx.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+        let tx_out = tx.clone();
+        let done_out = done_tx.clone();
+        let h_out = std::thread::spawn(move || {
+            let r = FloodReader {
+                remaining: TOTAL,
+                chunk: 4096,
+            };
+            pump_pipe(r, tx_out, ProcEvent::Out);
+            let _ = done_out.send("out");
+        });
+        let tx_err = tx.clone();
+        let done_err = done_tx.clone();
+        let h_err = std::thread::spawn(move || {
+            let r = FloodReader {
+                remaining: TOTAL,
+                chunk: 4096,
+            };
+            pump_pipe(r, tx_err, ProcEvent::Err);
+            let _ = done_err.send("err");
+        });
+        drop(tx);
+        drop(done_tx);
+
+        let mut out_bytes = 0usize;
+        let mut err_bytes = 0usize;
+        let mut done = 0usize;
+        loop {
+            match rx.blocking_recv() {
+                Some(ProcEvent::Out(s)) => {
+                    out_bytes += s.len();
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+                Some(ProcEvent::Err(s)) => {
+                    err_bytes += s.len();
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+                Some(_) => {}
+                None => break,
+            }
+            while done_rx.try_recv().is_ok() {
+                done += 1;
+            }
+            if done == 2 && probe.is_some() {
+                // 两个生产者都结束 → 丢弃 probe，排空后通道关闭。
+                probe = None;
+            }
+        }
+        h_out.join().expect("stdout pump");
+        h_err.join().expect("stderr pump");
+        assert_eq!(out_bytes, TOTAL, "stdout 必须完整送达");
+        assert_eq!(err_bytes, TOTAL, "stderr 必须完整送达");
+    }
+
+    // TC-CR-P1-06  ★ 累积上限：超过 4 MiB 后停止增长；截断按字符边界（UTF-8 合法）。
+    #[test]
+    fn accumulator_caps_at_four_mib_and_stops_growing() {
+        let mut acc = String::new();
+        let mut truncated = false;
+        let chunk = "a".repeat(64 * 1024);
+        for _ in 0..200 {
+            accumulate_capped(&mut acc, &mut truncated, &chunk);
+        }
+        assert!(truncated);
+        assert_eq!(
+            acc.len(),
+            MAX_STREAM_ACCUM_BYTES,
+            "累积必须被精确截到 4 MiB 上界"
+        );
+        let before = acc.len();
+        accumulate_capped(&mut acc, &mut truncated, &"b".repeat(1024));
+        assert_eq!(acc.len(), before, "超限后不得继续增长");
+
+        // 多字节字符：截断点必须回退到字符边界（仍是合法 UTF-8）
+        let mut acc2 = String::new();
+        let mut tr2 = false;
+        let cjk = "中".repeat(40_000); // 120 KB
+        for _ in 0..80 {
+            accumulate_capped(&mut acc2, &mut tr2, &cjk);
+        }
+        assert!(tr2);
+        assert!(acc2.len() <= MAX_STREAM_ACCUM_BYTES);
+        assert!(
+            std::str::from_utf8(acc2.as_bytes()).is_ok(),
+            "截断不得破坏 UTF-8"
+        );
+    }
+
+    // TC-CR-P1-07  ★ 超长无换行输出：行缓冲必须有界（强制切行，不无界增长）。
+    #[test]
+    fn line_buffer_stays_bounded_on_newline_free_output() {
+        let max_line = crate::services::terminal_state::TERMINAL_LINE_MAX_BYTES;
+        let mut buf = String::new();
+        let chunk = "c".repeat(4096);
+        let mut lines = 0usize;
+        let mut max_buf = 0usize;
+        for _ in 0..400 {
+            // 1.6 MiB 完全无换行
+            let out = take_complete_lines(&mut buf, &chunk);
+            lines += out.len();
+            max_buf = max_buf.max(buf.len());
+        }
+        assert!(
+            max_buf <= max_line + 4096 + 8,
+            "line_buf 必须有界（≤ 单行上限 + 一个读块），实际 {max_buf}"
+        );
+        assert!(lines >= 1, "超长无换行数据应被强制切行交给终端管线");
+        // 末尾残留也必须有界
+        assert!(buf.len() <= max_line + 4096 + 8);
+    }
+
+    // TC-CR-P1-08  UTF-8 字符被读块边界切半：拼接后的输出必须完整（无 U+FFFD）。
+    #[test]
+    fn utf8_split_across_reads_is_preserved() {
+        let original = "中A😀B—end";
+        let data = original.as_bytes().to_vec();
+        // 每次 read 只给 1 字节 → 每个多字节字符都被切碎
+        let reader = LimitedReader {
+            data,
+            pos: 0,
+            step: 1,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ProcEvent>(PROC_EVENT_CHANNEL_CAPACITY);
+        let pump = std::thread::spawn(move || {
+            pump_pipe(reader, tx, ProcEvent::Out);
+        });
+        let mut got = String::new();
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                ProcEvent::Out(s) => got.push_str(&s),
+                _ => panic!("unexpected event"),
+            }
+        }
+        pump.join().unwrap();
+        assert_eq!(got, original, "UTF-8 边界处理必须保留（不得出现替换字符）");
+        assert!(!got.contains('\u{FFFD}'));
+    }
 }

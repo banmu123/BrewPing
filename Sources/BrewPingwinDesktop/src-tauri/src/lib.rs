@@ -481,9 +481,11 @@ async fn cancel_opencode_interactive(
 /// 取消一条 headless 命令（P1-03）：真实终止其进程树。
 ///
 /// 与 HTTP `POST /api/message/{id}/cancel` 共用 `cancel_command_flow` 同一条逻辑：
-/// - `cancelling` —— 终止已发起（前端保持"正在停止"，终态由执行链写入）；
+/// - `cancelling` —— 终止已成功发起（前端保持"正在停止"，终态由执行链写入）；
 /// - `cancelled` —— 排队期取消，终态已直接写入；
-/// - `already_finished` —— 命令已终态，无可终止的进程（前端提示后直接恢复 UI）。
+/// - `already_finished`（success=false）—— 命令已终态 / 自然完成已确立；
+/// - `failed`（success=false）—— 终止失败（权限不足 / taskkill 启动失败等），
+///   命令仍在运行，可重试（绝不伪装成取消成功）。
 #[tauri::command]
 async fn cancel_headless_command(
     core: tauri::State<'_, DesktopCore>,
@@ -493,7 +495,7 @@ async fn cancel_headless_command(
     if id.is_empty() {
         return Err("commandId is empty".into());
     }
-    Ok(match services::http_server::cancel_command_flow(&core.state, &id).await {
+    let outcome = match services::http_server::cancel_command_flow(&core.state, &id).await {
         services::http_server::CancelFlow::Cancelling => {
             serde_json::json!({ "success": true, "status": "cancelling", "commandId": id })
         }
@@ -506,10 +508,17 @@ async fn cancel_headless_command(
             "commandId": id,
             "error": "command already finished",
         }),
+        services::http_server::CancelFlow::CancelFailed(reason) => serde_json::json!({
+            "success": false,
+            "status": "failed",
+            "commandId": id,
+            "error": reason,
+        }),
         services::http_server::CancelFlow::Unknown => {
             return Err("unknown commandId".into());
         }
-    })
+    };
+    Ok(outcome)
 }
 
 #[tauri::command]
