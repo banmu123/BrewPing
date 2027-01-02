@@ -1161,18 +1161,22 @@ mod tests {
         assert_eq!(rendered, vec!["/opt/homebrew/bin", "/usr/bin", "/bin"]);
     }
 
-    // TC-6A-02  Finder 式精简 PATH：补上存在的 Node 目录，跳过不存在的
+    // TC-6A-02  Finder 式精简 PATH：补上存在的目录，跳过不存在的。
+    //           ⚠️ 跨平台：基准目录同样用真实存在的临时目录（不假设 /usr/bin 在
+    //           Windows 存在 —— 旧版断言 rendered.contains("/usr/bin") 在
+    //           Windows runner 上必挂，run #201/#202 实证）。
     #[test]
     fn build_runtime_path_adds_only_existing_dirs() {
         let a = tmpdir("exists-a");
         let b = tmpdir("missing-b");
         std::fs::remove_dir_all(&b).unwrap();
+        let c = tmpdir("exists-c");
         let extra = vec![a.clone(), b.clone()];
-        let base = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let base = std::env::join_paths([c.clone()]).unwrap();
         let path = build_runtime_path(&extra, &base, |p| p.is_dir());
         let rendered = path.to_string_lossy().to_string();
         assert!(rendered.starts_with(&a.to_string_lossy().to_string()));
-        assert!(rendered.contains("/usr/bin"));
+        assert!(rendered.contains(&c.to_string_lossy().to_string()));
         assert!(!rendered.contains(&b.to_string_lossy().to_string()));
     }
 

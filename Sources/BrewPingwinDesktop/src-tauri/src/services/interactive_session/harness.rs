@@ -199,7 +199,10 @@ impl Drop for PtyHarness {
     }
 }
 
-#[cfg(test)]
+// 本组测试 spawn `/bin/sh` + `head /dev/zero`：仅 Unix 有意义。
+// Windows runner 没有 /bin/sh —— 未 gate 会让 3 个测试在 Windows 必挂
+// （run #201/#202 实证），且属于平台边界而非产品缺陷。
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use portable_pty::CommandBuilder;

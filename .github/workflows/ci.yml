@@ -81,12 +81,15 @@ jobs:
   windows:
     name: Windows desktop · Rust tests + typecheck
     runs-on: windows-latest
-    # Windows runner 冷编译水位（两次实测）：
-    #   run #183（timeout 60min）：Rust tests 59.3min 被砍；
-    #   run #201（timeout 120min）：Rust tests ~103min 再次被砍（cancel）。
-    # 冷编译 + release 构建 + NSIS/MSI 的总和超过 120min —— 放宽到 180，
-    # 并用 rust-cache 消除冷编译根因（命中缓存后 Rust tests 预期 <25min）。
-    timeout-minutes: 180
+    # 更正后的根因（run #201/#202 日志实证，非编译慢）：
+    #   · 编译 355 个 crate 仅 ~4.5min；测试 05:02 就开跑；
+    #   · `windows_timewait_recovery_prefers_original_port` 单线程 runtime +
+    #     同步 TCP → 死锁，挂起 3h 直到 job timeout（真正拖死 job 的元凶）；
+    #   · 另有 4 个 Windows 必挂测试（/bin/sh harness ×3、/usr/bin 断言 ×1）
+    #     与 1 个旧 proc_control 树测试，已在本分支修复。
+    # 修完后冷编译+测试 ~5-6min，release 构建 + NSIS/MSI 预计 15-25min：
+    # timeout 60 足够；不再用 180 掩盖挂起（挂起会导致失败而不是静默等待）。
+    timeout-minutes: 60
     env:
       # 测试构建隔离：不碰 runner 用户的 ~/.brewping（正式数据目录）与默认 8787。
       # 仅使用 job 级可用的 github 上下文（runner 上下文在这里不可用）。
@@ -97,9 +100,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache cargo build artifacts
-        # 🚨 Windows runner 每次全量冷编译 tauri 全家桶 dev-deps（>60min）是
-        # 上两轮 CI 被超时砍掉的根因。key 含 Cargo.lock 与 rustc 版本，
-        # 依赖不变时直接命中缓存。
+        # 缓存 dev/release 增量编译产物（key 含 Cargo.lock 与 rustc 版本）。
+        # 首次 run 为冷编译（日志确认 `No cache found`）；成功完成后 post step
+        # 才写缓存（此前两次 run 皆在测试挂起后被取消 → 从未保存成功）。
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: Sources/BrewPingwinDesktop/src-tauri
