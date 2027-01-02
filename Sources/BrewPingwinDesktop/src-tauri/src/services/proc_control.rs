@@ -571,7 +571,17 @@ mod tests {
         };
 
         assert_eq!(reg.cancel("c1"), CancelOutcome::Cancelling);
-        assert_eq!(reg.cancel("c1"), CancelOutcome::AlreadyCancelling);
+        // 第二次取消：进程可能仍在退出途中（AlreadyCancelling）或已被回收
+        // （AlreadyExited，尤其 Windows taskkill /F 秒杀）—— 两者都是合法幂等
+        // 结果；唯一禁止的是再次 Cancelling（重复发信号）或 Failed。
+        let second = reg.cancel("c1");
+        assert!(
+            matches!(
+                second,
+                CancelOutcome::AlreadyCancelling | CancelOutcome::AlreadyExited
+            ),
+            "重复 cancel 必须幂等（不得重复发信号）: {second:?}"
+        );
         assert_eq!(reg.running_count(), 1, "取消不移除条目，收尾才移除");
 
         let code = reaper.join().expect("reaper thread");
@@ -581,6 +591,60 @@ mod tests {
         assert_eq!(reg.running_count(), 0);
         assert_eq!(reg.cancel("c1"), CancelOutcome::NotRunning);
         assert!(!reg.finish("c1"), "重复 finish 返回 false");
+    }
+
+    // TC-PC-01b（Unix 确定性）：宽限期内（进程忽略 TERM、仍存活）第二次取消
+    //             **必然**是 AlreadyCancelling（不依赖调度运气）；随后宽限期到
+    //             升级 SIGKILL 完成回收，终态 cancelled。
+    #[cfg(unix)]
+    #[test]
+    fn already_cancelling_is_reported_during_grace_period() {
+        // 忽略 TERM 且循环续命：组 TERM 只杀掉当前 sleep，sh 仍存活直到 SIGKILL。
+        // 先等 started 标记（trap 已安装）再取消 —— 否则 TERM 可能赶在 sh 执行
+        // 脚本前到达（默认动作直接杀死），测试就成了调度竞态。
+        let dir = temp_dir("grace");
+        let started = dir.join("started");
+        let script = dir.join("ignore-term.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\ntouch '{}'\nwhile :; do sleep 1; done\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut child = spawn_with_group("/bin/sh", &[&script.to_string_lossy()]);
+        let reg = HeadlessProcRegistry::new();
+        let entry = reg.register("c1b", child.id());
+        let reaper = {
+            let entry = Arc::clone(&entry);
+            std::thread::spawn(move || reap_until_exit(&mut child, &entry))
+        };
+        wait_until(Duration::from_secs(5), "trap installed", || {
+            started.exists()
+        });
+        let t0 = Instant::now();
+        assert_eq!(reg.cancel("c1b"), CancelOutcome::Cancelling);
+        assert_eq!(
+            reg.cancel("c1b"),
+            CancelOutcome::AlreadyCancelling,
+            "宽限期内进程仍存活 → 第二次取消必须是 AlreadyCancelling"
+        );
+        // 回收线程在 2s 宽限后由 SIGKILL 升级终止进程。
+        let code = reaper.join().expect("reaper thread");
+        assert!(code.is_ok());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1500),
+            "必须经过宽限期才升级 SIGKILL（实际 {:?}）",
+            t0.elapsed()
+        );
+        assert_eq!(reg.debug_phase("c1b"), Some("exited_cancelled"));
+        assert!(reg.finish("c1b"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // TC-PC-02  未取消自然退出：reap 记 Exited{cancelled:false}，finish false；
