@@ -1,7 +1,7 @@
 # BrewPing — P1-03.1 Headless Cancellation & Memory Safety Hardening（2027-01-02）
 
 分支 `fix/tauri-desktop-blockers-20261229`（基线 HEAD `2cf2615`，前置 `dd8659a`）。
-**本轮按约束未提交、未推送、未合并**：全部改动留在工作区（`git status` 见 §11）。
+**最终交付状态（2027-01-02 更新）**：已提交并推送 5 个代码/报告提交，CI 验证 HEAD `fadc467`；CI run `53236442212`（#208）**6/6 全绿**，Windows job 首次真实全通过。本报告最终同步勘误位于该 HEAD 之上（纯文档，不改变代码与 CI 结论）。下文 §6 / §8–§11 已同步至最终实证，早期「未推送 / NOT RUN」为 `d7a8108` 当时快照。
 
 ## 1. 原始问题与根因
 
@@ -25,6 +25,8 @@
 | `services/agent_discovery.rs` | `build_runtime_path_adds_only_existing_dirs` 改跨平台（不再断言 `/usr/bin` 在 Windows 存在） |
 | `services/interactive_session/harness.rs` | 测试模块 `#[cfg(all(test, unix))]`（spawn `/bin/sh`，Windows 无意义） |
 | `.github/workflows/ci.yml` | Windows job：`timeout-minutes` 180 → **60**（注释改为日志实证根因）；保留 `rust-cache` |
+| `tests/interactive_session_e2e.rs` | 文件头 `#![cfg(unix)]`：Windows `start_opencode` 返回 `Unsupported`，避免 12 例平台不适用失败（run #206 实证） |
+| `docs/audits/BrewPing-Tauri-P1-03.1-Cancellation-Hardening-2027-01-02.md` | 本报告（含最终 CI 实证口径） |
 
 ## 3. 取消流程对照（旧 → 新）
 
@@ -85,19 +87,21 @@ HTTP 对外协议兼容：既有 200 cancelling / 200 cancelled / 409 / 404 语�
 |---|---|---|
 | macOS（本机实跑） | `proc_control::cancel_kills_whole_process_tree_and_spares_unrelated`：root sh → 中间 sh → 孙 sleep(pid 落盘)，另起邻居进程；取消后 OS 级 `kill(pid,0)` 轮询证实 root 死 / **孙死** / done 未出现 / **邻居存活** | **PASS** |
 | macOS（本机实跑） | `cancel_all_sync_terminates_and_waits_for_exit` / `cancelled_phase_overrides_graceful_exit_code` / `natural_exit_then_late_cancel_is_already_exited` 等 7 例 | **PASS** |
-| Windows | 同一 `cancel_kills_whole_process_tree_and_spares_unrelated` 的 Windows 分支：cmd → powershell(Start-Process) → ping；`tasklist /FI "PID eq"` 逐 PID 验活；taskkill 退出码分类 | **代码已实现，NOT RUN**（本机 macOS，无 Windows；按约束未推送故未能在 runner 执行） |
-| Windows | `windows_timewait_recovery_prefers_original_port`（多线程 runtime 修复）及 4 个原先必挂测试修复 | **NOT RUN**（同上） |
+| Windows（CI #208 runner 实跑） | 同一 `cancel_kills_whole_process_tree_and_spares_unrelated` 的 Windows 分支：cmd → powershell(Start-Process) → ping；`tasklist /FI "PID eq"` 逐 PID 验活；taskkill 退出码分类 | **PASS**（`02:36:44.679Z ok`，见 #208 Windows 日志） |
+| Windows（CI #208 runner 实跑） | `windows_timewait_recovery_prefers_original_port`（多线程 runtime 修复）、`build_runtime_path_adds_only_existing_dirs`、3 例 harness gate 及 `interactive_session_e2e` `#![cfg(unix)]` | **PASS**（lib 437 passed / 0 failed / 1 ignored，PTY e2e 编译为 0 例） |
 
 ## 7. 新增测试用例与数量
 
-**+15**（lib 419→434 passed；总 453 passed / 0 failed，含 12 PTY e2e + 7 supervisor）：
+**+15**（较 P1-03 基线 419→434 lib passed；最终 CI #208 实测：macOS lib 435 + 12 PTY e2e + 7 supervisor = **454 passed / 0 failed**，Windows lib **437 passed / 0 failed**；均 1 ignored）：
 
 - `command_runner::tests` ×8：通道容量上界、stdout 背压阻塞、stdout 慢消费全量、stderr 慢消费全量、双流并发无死锁、4 MiB 累积停止、无换行行缓冲有界、UTF-8 逐字节切分还原。
 - `proc_control::tests` ×8（重写；旧 6 例中 4 例保留语义更新 + 新 4 类）：幂等+回收定格、自然退出→晚到 cancel=AlreadyExited、取消优先于优雅 exit0、不存在进程=AlreadyExited、排队标记一次性、三代树+邻居、退出 cancel_all_sync、缺失进程快速处理。
 - `http_server::tests` ×5：BeforeRegister 窗口取消（确定性屏障）、double cancel、app-exit cancel_all_sync 端到端、2100 行双流高输出（终端 ≤2000 行 + 转录完成）、>4 MiB 无换行巨量输出（unix，截断标记 4 MiB 上界 + 64 KiB 单行上界）。
 - 修复旧测试：`build_runtime_path_adds_only_existing_dirs`（跨平台）、harness 3 例 gate unix、`windows_timewait_recovery_prefers_original_port` 多线程 runtime。
 
-## 8. CI Run 真实结果（只读分析，未产生新 run）
+## 8. CI Run 真实结果
+
+**诊断阶段（只读分析，未产生新 run）**：
 
 | Job | #201 (52666029719, head `0b1991d`) | #202 (52682845793, head `2cf2615`) |
 |---|---|---|
@@ -113,19 +117,29 @@ HTTP 对外协议兼容：既有 200 cancelling / 200 cancelled / 409 / 404 语�
 - 编译：`Compiling` 355 个 crate，`04:58:38 → 05:02:36 = 3m58s`（Finished test profile 4m31s）→ **不是编译慢**。
 - 测试：`05:02:36 running 428 tests`；~7s 内 421 ok / 5 FAILED / 1 ignored；`05:03:37` 报 `windows_timewait_recovery_prefers_original_port has been running for over 60 seconds` → 之后无任何测试进展直到 180min job 超时。FAILED：`build_runtime_path_adds_only_existing_dirs`、`harness::{drain_empty_returns_fast,drain_is_incremental,output_queue_is_bounded}`、`proc_control::cancel_kills_process_tree`。
 - 后续步骤（Cargo check / Cargo release build / NSIS+MSI）在两次 run 中均 `skipped`（从未执行）。Cargo check 复用 test 编译的 dev 产物（同 target 增量）；**release build 是独立 profile 需冷编译**（`cargo build --release`；非测试产物）→ rust-cache 命中后 dev+release 均可复用。
-- 未执行：本机无 Windows、无 release/bundle 实测数据（NOT RUN）。
+**交付阶段（推送后 CI 实测）**：
+
+| Run | Head | 结果 | 关键证据 |
+|---|---|---|---|
+| #206 (`53234111645`) | `d7a8108` | 5/6 绿，Windows 失败 | Windows lib 437 passed / 12 FAILED：PTY e2e 12 例因 `Unsupported` 全挂 → `tests/interactive_session_e2e.rs` 加 `#![cfg(unix)]` |
+| #207 (`53235360101`) | `9ff4998` | 5/6 绿，Windows 失败 | Windows 仅 1 例 `cancel_flow_is_idempotent` 调度竞态（taskkill 秒杀后合法 `AlreadyExited`）→ 接受 `{AlreadyCancelling, AlreadyExited}` + 补 Unix `trap '' TERM` 确定性宽限期用例 |
+| **#208 (`53236442212`)** | **`fadc467`** | **6/6 success** | Windows 11.0min 全绿：Rust tests 3.0m（**437 passed / 0 failed / 1 ignored**，含三代进程树、BeforeRegister、高输出/4MiB 截断）、Cargo check 1.0m、release 4.2m、NSIS/MSI 1.8m、Post Cache 0.4m；macOS desktop 12.7min（lib 435 + 12 PTY e2e + 7 supervisor 全通过）；其余 4 job 全绿 |
 
 ## 9. 缓存结论
 
-#202：**未命中**（`No cache found`）、**未保存**（post step skipped，job cancelled）→ `swatinem/rust-cache` 在失败/取消 job 不写缓存，这是此前"加了缓存仍慢"假象的一部分；本次修完挂起 + 测试失败后，预期首个 run 冷编译 ~5min + 测试 ~1min + release/bundle 15-25min 内成功（timeout 60），成功后 post 步骤真实写缓存；后续 run 命中（key 依 rustc/Cargo.lock 变化自动失效）。**复用效果 NOT VERIFIED**（需推送后 runner 实跑）。
+#202：**未命中**（`No cache found`）、**未保存**（post step skipped，job cancelled）→ `swatinem/rust-cache` 在失败/取消 job 不写缓存，这是此前“加了缓存仍慢”假象的一部分。
+
+#208：restore 仍 `No cache found`（首次成功 run）；**`Post Cache cargo build artifacts` success，真实保存 1,164,429,122 B（≈1.08 GiB）**，key `v0-rust-windows-Windows_NT-x64-4e92d04a-c0b1ca30`，restore key `v0-rust-windows-Windows_NT-x64-4e92d04a`（含 rustc 1.100.1、CARGO_INCREMENTAL、`.cargo/config.toml` / `Cargo.lock` / `Cargo.toml`，缓存路径含 `target/`）。**缓存命中复用效果 NOT VERIFIED**（需后续 run 实证）。
 
 ## 10. NOT RUN 与剩余风险
 
-- **NOT RUN**：Windows 全部修复（多线程 runtime、agent_discovery 测试、harness gate、新 proc_control 树测试、`taskkill` 128/权限分类、cmd+PowerShell 树脚本）；Windows runner 验证缓存命中/保存；NSIS/MSI；macOS GUI/PTY（本轮未改 UI 层，未复测，前轮已有实测记录）。
-- 风险：新 Windows 树测试依赖 runner 自带 PowerShell 与 tasklist（GH windows-latest 具备；本机未执行）；`cancel_all_sync` 在闭包线程被永久挂起时的兜底为锁内强杀（已实现但该极端路径未实测）；终端最坏内存 = 2000 行 × 64 KiB ≈ 128 MiB（有界但偏大，属既有行级语义未改）；HTTP `wait_terminal_flow` 5s 熔断后返回 409 `working`（极端路径）。
+- **已在 CI #208 验证**：Windows 全部修复（多线程 runtime、agent_discovery 测试、harness gate、`interactive_session_e2e` 平台 gate、新 `proc_control` 三代进程树测试、`taskkill` 退出码分类、cmd+PowerShell 树脚本）；Windows 缓存保存；NSIS/MSI 测试打包；macOS Rust tests + release build + test bundle。
+- **NOT VERIFIED**：缓存命中复用（需后续 run）；带签名凭据的正式 Windows/macOS 发行包（runner 用 no-signing test bundle，凭据由维护者配置）；macOS GUI/键盘/托盘/mDNS 交互（本轮未改 UI 层，前轮已有真实 GUI HTTP 链路实测记录）。
+- 剩余风险：`cancel_all_sync` 在闭包线程被永久挂起时的兜底为锁内强杀（已实现但该极端路径未实测）；终端最坏内存 = 2000 行 × 64 KiB ≈ 128 MiB（有界但偏大，属既有行级语义未改）；HTTP `wait_terminal_flow` 5s 熔断后返回 409 `working`（极端路径）；中继/共享令牌无设备级吊销（属远程实验路径，与本次 headless 取消无关）。
 - 停止条件评估：均未触发 — PID 生命周期在现有架构内由「所有权 + 条目锁」闭合（无需 Job Object 架构调整）；有界通道经 8 例单测证明无死锁；取消/自然完成线性化唯一（条目锁）；退出路径同步强杀兜底已实现。
 
 ## 11. 最终 Git 状态
 
-- 分支 `fix/tauri-desktop-blockers-20261229`，HEAD 仍为 **`2cf26152802ed8caf7b5d2a1a0747a1fcaf642f6`**（未提交、未推送）。
-- `git diff --stat`：7 files changed, **+1504 / −359**（`proc_control.rs`、`command_runner.rs`、`http_server.rs`、`lib.rs`、`agent_discovery.rs`、`harness.rs`、`ci.yml`）；本报告为新增未跟踪文件；`git diff --check` 无空白错误；`cargo fmt --check` 仅余基线既有差异（本轮文件 0 差异）。
+- 分支 `fix/tauri-desktop-blockers-20261229`，CI 验证 HEAD **`fadc467`**（`fix(test): 消除 Windows 上 proc_control 幂等断言的调度竞态`），已与 `origin/fix/tauri-desktop-blockers-20261229` 同步；本报告最终口径勘误提交位于其上（纯文档，不改变已验证代码）。
+- 提交链：`3fb19c1`（P1-03.1 核心加固）→ `8e82657`（Windows 测试修复 + timeout 180→60）→ `d7a8108`（本报告初版）→ `9ff4998`（`#![cfg(unix)]`）→ `fadc467`（幂等断言竞态修正）。
+- 核心加固 diff：`7 files changed, +1504 / −359`（`proc_control.rs`、`command_runner.rs`、`http_server.rs`、`lib.rs`、`agent_discovery.rs`、`harness.rs`、`ci.yml`），另含 `tests/interactive_session_e2e.rs` 与本报告；`git diff --check` 无空白错误；`cargo fmt --check` 仅余基线既有差异（本轮文件 0 差异）。
