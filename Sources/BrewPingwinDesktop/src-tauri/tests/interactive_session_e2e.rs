@@ -3,6 +3,11 @@
 //! 不是 React mock。覆盖：启动/就绪/多轮输入/清屏重绘/resize/Stop 幂等/
 //! 启动中取消/取消与输出并发/超时强杀/多会话并发/终态一致/无残留。
 
+// 交互式 PTY 在 Windows 明确不支持（SessionRegistry::start_opencode 返回
+// Unsupported）—— 本组 e2e 只针对 Unix 实现；Windows 上编译为 0 个测试。
+// run #206 证据：未 gate 时 12 例在 Windows 全部因 Unsupported 失败。
+#![cfg(unix)]
+
 use brewping_lib::services::interactive_session::controller::TerminalInput;
 use brewping_lib::services::interactive_session::process_supervisor::TerminateOutcome;
 use brewping_lib::services::interactive_session::session_registry::SessionRegistry;
